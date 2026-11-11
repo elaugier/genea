@@ -16,6 +16,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
+genea-application = { path = "../../../crates/genea-application" }
+genea-domain = { path = "../../../crates/genea-domain" }
 genea-extensions = { path = "../../../crates/genea-extensions" }
 tempfile.workspace = true
 tokio.workspace = true

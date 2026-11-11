@@ -294,4 +294,66 @@ permissions = ["person:read", "event:read"]
         let text = VALID.replace("id = \"lifespan\"", "id = \"lifespan/evil\"");
         assert!(ExtensionManifest::parse(&text, ".").is_err());
     }
+
+    #[test]
+    fn deduplicates_permissions() {
+        let text = VALID.replace(
+            "permissions = [\"person:read\", \"event:read\"]",
+            "permissions = [\"person:read\", \"person:read\", \"event:read\"]",
+        );
+        let manifest = ExtensionManifest::parse(&text, ".").expect("manifest");
+        assert_eq!(manifest.permissions.len(), 2);
+    }
+
+    #[test]
+    fn permissions_are_optional() {
+        let text = VALID.replace(
+            "permissions = [\"person:read\", \"event:read\"]",
+            "permissions = []",
+        );
+        let manifest = ExtensionManifest::parse(&text, ".").expect("manifest");
+        assert!(manifest.permissions.is_empty());
+        assert!(!manifest.has_permission(Permission::PersonRead));
+    }
+
+    #[test]
+    fn rejects_control_characters_in_entrypoints() {
+        let text = VALID.replace(
+            "entrypoint = \"genea-extension-lifespan\"",
+            "entrypoint = \"genea\\u0007evil\"",
+        );
+        assert!(ExtensionManifest::parse(&text, ".").is_err());
+    }
+
+    #[test]
+    fn resolves_entrypoints_relative_to_the_manifest_dir() {
+        let directory = tempfile::tempdir().expect("dir");
+        let tool = directory
+            .path()
+            .join(format!("tool{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&tool, b"").expect("tool file");
+        let text = VALID.replace(
+            "entrypoint = \"genea-extension-lifespan\"",
+            "entrypoint = \"tool\"",
+        );
+        let manifest = ExtensionManifest::parse(&text, directory.path()).expect("valid manifest");
+        assert_eq!(manifest.resolve_entrypoint().expect("resolved"), tool);
+    }
+
+    #[test]
+    fn missing_entrypoints_are_reported_with_the_manifest_dir() {
+        let directory = tempfile::tempdir().expect("dir");
+        let text = VALID.replace(
+            "entrypoint = \"genea-extension-lifespan\"",
+            "entrypoint = \"definitely-missing-tool-xyz\"",
+        );
+        let manifest = ExtensionManifest::parse(&text, directory.path()).expect("valid manifest");
+        let error = manifest.resolve_entrypoint().expect_err("must fail");
+        assert!(error.to_string().contains("definitely-missing-tool-xyz"));
+        assert!(
+            error
+                .to_string()
+                .contains(&directory.path().display().to_string())
+        );
+    }
 }

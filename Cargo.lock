@@ -721,6 +721,8 @@ name = "genea-extension-lifespan"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "genea-application",
+ "genea-domain",
  "genea-extensions",
  "serde",
  "serde_json",
