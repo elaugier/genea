@@ -78,6 +78,7 @@ anglaises et exerce le pipeline complet (outils, propositions, audit).
 | `genea search <texte>` | recherche multi-entités |
 | `genea proposals list/accept/reject` | examine et décide les propositions |
 | `genea export [-o fichier]` | exporte toutes les données structurées en JSON |
+| `genea import gedcom <fichier>` | importe un GEDCOM 5.x (sous-ensemble, voir ci-dessous) |
 | `genea backup <destination>` | sauvegarde cohérente de SQLite |
 | `genea ext list/call` | lit ou exécute une extension approuvée |
 | `genea ai status/chat` | état du fournisseur, conversation sans TUI |
@@ -231,6 +232,36 @@ data/genea.db        # SQLite en mode WAL, schéma versionné
 data/media/<xx>/<sha256>
 ```
 
+## Import GEDCOM
+
+`genea import gedcom <fichier>` lit un export GEDCOM 5.x et l'écrit dans la
+base en une seule transaction atomique, avec une entrée d'audit
+`import:gedcom` par entité. Le sous-ensemble pris en charge :
+
+- `INDI` : noms (`NAME`, `GIVN`/`SURN`), `SEX`, événements `BIRT`, `DEAT`,
+  `BAPM`, `CHR`, `BURI`, `OCCU`, `RESI`, `NATU`, `EMIG`, `IMMI` ;
+- `FAM` : `HUSB`/`WIFE` (relation conjugale), `CHIL` (filiations), événements
+  `MARR` et `DIV` ;
+- `SOUR` : notices sources et citations `SOUR` transformées en assertions de
+  provenance ;
+- dates `ABT`/`BEF`/`AFT`/`BET…AND`/`FROM…TO`, mois français et anglais,
+  lignes de continuation et `CONT`/`CONC`.
+
+Les identifiants importés sont déterministes (`gedcom-<xref>` pour les
+enregistrements, `gedcom-e/r/a<n>` pour les entités dérivées). Relancer le
+même fichier échoue proprement ; `--skip-existing` ignore les enregistrements
+déjà présents et `--dry-run` affiche l'analyse sans rien écrire :
+
+```powershell
+genea import gedcom export.ged --dry-run
+genea import gedcom export.ged --skip-existing
+```
+
+Ce n'est pas une implémentation complète de la norme : `OBJE`, `NOTE`
+(texte conservé en description), `SUBM`, `REPO` détaillés, événements `EVEN`
+typés et la plupart des qualificatifs d'incertitude sont ignorés avec un
+avertissement. L'export GEDCOM n'est pas encore fourni ; l'export JSON l'est.
+
 - L'export JSON décrit toutes les entités structurées ; les octets des médias
   restent dans le magasin local.
 - `genea backup <fichier>` utilise la sauvegarde SQLite pour produire une copie
@@ -261,7 +292,8 @@ et le vrai magasin de médias, sans mock réseau.
   la réponse complète via `generate`.
 - Il n'y a pas de moteur GGUF intégré : un modèle local doit être servi par
   `llama-server`, Ollama ou un service compatible.
-- Pas d'import/export GEDCOM pour l'instant ; seul l'export JSON est fourni.
+- L'import GEDCOM couvre un sous-ensemble (voir « Import GEDCOM ») ; il n'y a
+  pas encore d'export GEDCOM, seul l'export JSON est fourni.
 - Les médias ne sont pas encore téléversés depuis l'interface web.
 - L'extension d'exemple ne reçoit que les données d'une personne et de ses
   événements ; il n'existe pas encore de registre d'extensions distant.

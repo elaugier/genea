@@ -111,7 +111,7 @@ produisent jamais de mutation directe.
 | `genea-ai-api` | `ModelProvider`, capacités, messages, outils, streaming, formats de sortie |
 | `genea-ai-fake` | moteur de règles déterministe pour tests et démonstration |
 | `genea-ai-openai` | adaptateur HTTP `/chat/completions` |
-| `genea-application` | services, commandes, propositions, arbre, chronologie, export |
+| `genea-application` | services, commandes, propositions, arbre, chronologie, export, import GEDCOM |
 | `genea-orchestrator` | boucle de chat, registre d'outils, propositions |
 | `genea-extensions` | manifestes, permissions, décision de confiance, hôte stdio |
 | `genea-tui` | interface Ratatui/Crossterm |

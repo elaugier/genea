@@ -11,6 +11,7 @@ pub mod clock;
 pub mod commands;
 pub mod demo;
 pub mod error;
+pub mod gedcom;
 pub mod service;
 pub mod types;
 pub mod ui;
@@ -21,6 +22,7 @@ pub use commands::{
     NewAssertion, NewEvent, NewMedia, NewPerson, NewRelationship, NewSource, ProposedMutation,
 };
 pub use error::{AppResult, ApplicationError};
+pub use gedcom::{GedcomError, GedcomStats, ImportReport, ParsedGedcom, parse as parse_gedcom};
 pub use service::{Application, ExportBundle, ExportMedia};
 pub use types::{
     EventView, PersonDetail, PersonSummary, ProposalView, RelationshipView, SearchHitView,

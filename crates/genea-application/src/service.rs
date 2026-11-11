@@ -21,6 +21,7 @@ use crate::commands::{
     NewAssertion, NewEvent, NewMedia, NewPerson, NewRelationship, NewSource, ProposedMutation,
 };
 use crate::error::{AppResult, ApplicationError};
+use crate::gedcom::{ImportReport, ParsedGedcom};
 use crate::types::{
     EventView, PersonDetail, PersonSummary, ProposalView, RelationshipView, TimelineEntry,
     TimelineView, TreeEdge, TreeNode, TreeView,
@@ -476,6 +477,149 @@ impl Application {
                 id: subject.id().to_owned(),
             })
         }
+    }
+
+    // ----------------------------------------------------------------- import
+
+    /// Parses GEDCOM text into domain entities without touching storage.
+    /// Used for dry-runs and previews.
+    pub fn gedcom_preview(&self, text: &str, import_name: &str) -> AppResult<ParsedGedcom> {
+        crate::gedcom::parse(text, self.clock.now(), import_name)
+            .map_err(|error| ApplicationError::InvalidInput(error.to_string()))
+    }
+
+    /// Commits a parsed GEDCOM import as a single atomic batch. When
+    /// `skip_existing` is set, entities whose deterministic `gedcom-` id is
+    /// already present are skipped instead of failing the whole import.
+    pub async fn import_gedcom(
+        &self,
+        parsed: ParsedGedcom,
+        skip_existing: bool,
+    ) -> AppResult<ImportReport> {
+        let now = self.clock.now();
+        let actor = "import:gedcom";
+        let mut batch = WriteBatch::new();
+        let mut report = ImportReport {
+            warnings: parsed.warnings.len(),
+            ..ImportReport::default()
+        };
+
+        for person in &parsed.people {
+            if skip_existing && self.repository.get_person(&person.id).await?.is_some() {
+                report.skipped_existing += 1;
+                continue;
+            }
+            batch.push(WriteOp::InsertPerson(person.clone()));
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.gedcom.person",
+                EntityKind::Person,
+                person.id.as_str(),
+                serde_json::json!({"name": person.display_name()}),
+            ));
+            report.imported.people += 1;
+        }
+        for event in &parsed.events {
+            if skip_existing && self.repository.get_event(&event.id).await?.is_some() {
+                report.skipped_existing += 1;
+                continue;
+            }
+            batch.push(WriteOp::InsertEvent(event.clone()));
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.gedcom.event",
+                EntityKind::Event,
+                event.id.as_str(),
+                serde_json::json!({"kind": event.kind.code()}),
+            ));
+            report.imported.events += 1;
+        }
+        for relationship in &parsed.relationships {
+            if skip_existing
+                && self
+                    .repository
+                    .get_relationship(&relationship.id)
+                    .await?
+                    .is_some()
+            {
+                report.skipped_existing += 1;
+                continue;
+            }
+            batch.push(WriteOp::InsertRelationship(relationship.clone()));
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.gedcom.relationship",
+                EntityKind::Relationship,
+                relationship.id.as_str(),
+                serde_json::json!({"kind": relationship.kind.code()}),
+            ));
+            report.imported.relationships += 1;
+        }
+        for source in &parsed.sources {
+            if skip_existing && self.repository.get_source(&source.id).await?.is_some() {
+                report.skipped_existing += 1;
+                continue;
+            }
+            batch.push(WriteOp::InsertSource(source.clone()));
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.gedcom.source",
+                EntityKind::Source,
+                source.id.as_str(),
+                serde_json::json!({"title": source.title}),
+            ));
+            report.imported.sources += 1;
+        }
+        for assertion in &parsed.assertions {
+            if skip_existing
+                && self
+                    .repository
+                    .get_assertion(&assertion.id)
+                    .await?
+                    .is_some()
+            {
+                report.skipped_existing += 1;
+                continue;
+            }
+            batch.push(WriteOp::InsertAssertion(assertion.clone()));
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.gedcom.assertion",
+                EntityKind::Assertion,
+                assertion.id.as_str(),
+                serde_json::json!({"subject": assertion.subject.code()}),
+            ));
+            report.imported.assertions += 1;
+        }
+
+        self.repository.commit(batch).await?;
+        for kind in [
+            EntityKind::Person,
+            EntityKind::Event,
+            EntityKind::Relationship,
+            EntityKind::Source,
+            EntityKind::Assertion,
+        ] {
+            self.ui.publish(UiEvent::DataChanged {
+                kind,
+                id: "gedcom-import".to_owned(),
+            });
+        }
+        info!(
+            people = report.imported.people,
+            events = report.imported.events,
+            relationships = report.imported.relationships,
+            sources = report.imported.sources,
+            assertions = report.imported.assertions,
+            skipped = report.skipped_existing,
+            "GEDCOM import committed"
+        );
+        Ok(report)
     }
 
     // ----------------------------------------------------------------- media

@@ -119,6 +119,11 @@ enum Command {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
+    /// Importe des données depuis un format externe.
+    Import {
+        #[command(subcommand)]
+        command: ImportCommand,
+    },
     /// Sauvegarde cohérente de la base `SQLite`.
     Backup { destination: PathBuf },
     /// Outils d'extension.
@@ -206,6 +211,20 @@ enum SourceCommand {
         reference: Option<String>,
         #[arg(long)]
         url: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ImportCommand {
+    /// Importe un fichier GEDCOM 5.x (sous-ensemble : INDI, FAM, SOUR).
+    Gedcom {
+        file: PathBuf,
+        /// Affiche ce qui serait importé sans rien écrire.
+        #[arg(long)]
+        dry_run: bool,
+        /// Ignore les enregistrements dont l'identifiant gedcom- existe déjà.
+        #[arg(long)]
+        skip_existing: bool,
     },
 }
 
@@ -350,6 +369,11 @@ async fn run(cli: Cli) -> Result<()> {
             let config = Config::load_optional(cli.config.as_deref())?;
             let runtime = Runtime::build(&config).await?;
             cmd_export(&runtime, output.as_deref()).await
+        }
+        Command::Import { command } => {
+            let config = Config::load_optional(cli.config.as_deref())?;
+            let runtime = Runtime::build(&config).await?;
+            cmd_import(&runtime, command, json_output).await
         }
         Command::Backup { destination } => {
             let config = Config::load_optional(cli.config.as_deref())?;
@@ -905,6 +929,90 @@ async fn cmd_export(runtime: &Runtime, output: Option<&Path>) -> Result<()> {
         None => println!("{json}"),
     }
     Ok(())
+}
+
+async fn cmd_import(runtime: &Runtime, command: ImportCommand, json_output: bool) -> Result<()> {
+    match command {
+        ImportCommand::Gedcom {
+            file,
+            dry_run,
+            skip_existing,
+        } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("lecture de {}", file.display()))?;
+            let import_name = file.file_name().map_or_else(
+                || file.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let parsed = runtime
+                .application
+                .gedcom_preview(&text, &import_name)
+                .context("analyse du fichier GEDCOM")?;
+            if dry_run {
+                if json_output {
+                    print_json(&json!({
+                        "dry_run": true,
+                        "stats": parsed.stats,
+                        "warnings": parsed.warnings,
+                    }))?;
+                } else {
+                    print_gedcom_stats(&parsed.stats, &parsed.warnings);
+                    println!("Simulation : aucune donnée n'a été écrite.");
+                }
+                return Ok(());
+            }
+            let report = runtime
+                .application
+                .import_gedcom(parsed, skip_existing)
+                .await
+                .context("import GEDCOM")?;
+            if json_output {
+                print_json(&json!({
+                    "imported": report.imported,
+                    "skipped_existing": report.skipped_existing,
+                    "warnings": report.warnings,
+                }))?;
+            } else {
+                let stats = report.imported;
+                println!(
+                    "Import GEDCOM terminé : {} personnes, {} événements, {} relations, {} sources, {} assertions.",
+                    stats.people,
+                    stats.events,
+                    stats.relationships,
+                    stats.sources,
+                    stats.assertions
+                );
+                if report.skipped_existing > 0 {
+                    println!(
+                        "{} enregistrements déjà présents ignorés (--skip-existing).",
+                        report.skipped_existing
+                    );
+                }
+                if report.warnings > 0 {
+                    println!("{} avertissements rencontrés.", report.warnings);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_gedcom_stats(stats: &genea_application::GedcomStats, warnings: &[String]) {
+    println!(
+        "GEDCOM analysé : {} personnes, {} événements, {} relations, {} sources, {} assertions, {} avertissements.",
+        stats.people,
+        stats.events,
+        stats.relationships,
+        stats.sources,
+        stats.assertions,
+        stats.warnings
+    );
+    for warning in warnings.iter().take(20) {
+        println!("  ! {warning}");
+    }
+    if warnings.len() > 20 {
+        println!("  … et {} autres avertissements", warnings.len() - 20);
+    }
 }
 
 async fn cmd_ext(config: &Config, command: ExtCommand, json_output: bool) -> Result<()> {

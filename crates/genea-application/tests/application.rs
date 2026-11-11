@@ -278,6 +278,68 @@ async fn search_finds_accented_names_without_accents() {
 }
 
 #[tokio::test]
+async fn gedcom_import_commits_and_is_idempotent_with_skip_existing() {
+    let harness = harness().await;
+    let gedcom = "0 HEAD\n1 SOUR GenDIY\n\
+0 @I1@ INDI\n1 NAME A /B/\n1 SEX M\n\
+0 @I2@ INDI\n1 NAME C /D/\n1 SEX F\n\
+0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n\
+0 TRLR\n";
+    let parsed = harness
+        .application
+        .gedcom_preview(gedcom, "test.ged")
+        .expect("preview");
+    assert_eq!(parsed.people.len(), 2);
+
+    let report = harness
+        .application
+        .import_gedcom(parsed, false)
+        .await
+        .expect("import");
+    assert_eq!(report.imported.people, 2);
+    assert_eq!(report.imported.relationships, 1);
+
+    let stats = harness.application.stats().await.expect("stats");
+    assert_eq!(stats.people, 2);
+    assert_eq!(stats.relationships, 1);
+
+    let person = harness
+        .application
+        .find_person_by_name("A B")
+        .await
+        .expect("find")
+        .expect("person");
+    assert_eq!(person.id.as_str(), "gedcom-I1");
+
+    // A second import without skip_existing must fail atomically.
+    let parsed = harness
+        .application
+        .gedcom_preview(gedcom, "test.ged")
+        .expect("preview");
+    assert!(
+        harness
+            .application
+            .import_gedcom(parsed, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(harness.application.stats().await.expect("stats").people, 2);
+
+    // With skip_existing the same file is a no-op.
+    let parsed = harness
+        .application
+        .gedcom_preview(gedcom, "test.ged")
+        .expect("preview");
+    let report = harness
+        .application
+        .import_gedcom(parsed, true)
+        .await
+        .expect("reimport");
+    assert_eq!(report.imported.people, 0);
+    assert_eq!(report.skipped_existing, 3);
+}
+
+#[tokio::test]
 async fn a_human_can_still_propose_then_approve_a_person() {
     let harness = harness().await;
     let proposal = harness
