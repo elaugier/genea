@@ -1,0 +1,28 @@
+[package]
+name = "genea-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Embedded local HTTP visualisation server for genea"
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+genea-application = { path = "../genea-application" }
+genea-domain = { path = "../genea-domain" }
+genea-storage-api = { path = "../genea-storage-api" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+genea-media-local = { path = "../genea-media-local" }
+genea-storage-sqlite = { path = "../genea-storage-sqlite" }
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

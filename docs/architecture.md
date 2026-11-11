@@ -1,0 +1,230 @@
+# Architecture
+
+## Objectifs
+
+`genea` est une application locale, mono-utilisateur, dont les données
+généalogiques doivent rester lisibles et vérifiables longtemps après la
+disparition d'un service ou d'un modèle. L'architecture privilégie donc :
+
+1. **Un domaine indépendant** de SQLite, du réseau, du terminal et de tout
+   fournisseur de modèle.
+2. **Des contrats de stockage séparés par préoccupation** : données
+   généalogiques, octets de médias, conversations, propositions, recherche.
+3. **Une frontière nette pour l'IA** : l'assistant lit, mais ne peut écrire que
+   sous forme de proposition soumise à confirmation humaine.
+4. **Des composants remplaçables** : un fournisseur de stockage ou de modèle
+   peut être remplacé sans modifier le domaine ni les interfaces.
+5. **Un fonctionnement hors ligne par défaut** : aucune requête réseau n'est
+   nécessaire avec le fournisseur `fake`, et aucun modèle n'est requis.
+
+## Couches et dépendances
+
+```text
+genea-domain
+    ^
+    |  entités, IDs, dates, validation
+genea-storage-api          genea-ai-api
+    ^                          ^
+    |                          |
+genea-storage-sqlite       genea-ai-fake / genea-ai-openai
+genea-media-local              |
+    ^                          |
+    +-------- genea-application+
+                   ^
+                   |
+             genea-orchestrator
+              ^            ^
+       genea-tui      genea-web
+              ^            ^
+              +-- genea-cli+
+```
+
+- `genea-domain` ne dépend que de `chrono`, `serde` et `uuid` (pour les IDs).
+- `genea-storage-api` et `genea-ai-api` ne connaissent pas leurs
+  implémentations.
+- `genea-application` orchestre le domaine, les contrats de stockage et les
+  médias ; il ne connaît ni Axum, ni Ratatui, ni le fournisseur concret.
+- `genea-orchestrator` dépend d'un `ModelProvider` et du registre d'outils. Il
+  traduit les appels d'outils du modèle en lectures ou en propositions.
+- `genea-tui`, `genea-web` et `genea-cli` sont des adaptateurs d'entrée. La
+  CLI construit les mêmes objets et appelle les mêmes services.
+
+Aucun crate n'active `unsafe` (`#![forbid(unsafe_code)]` dans les crates
+concernés, `unsafe_code = "forbid"` au niveau du workspace).
+
+## Flux d'une requête
+
+### Lecture
+
+```text
+TUI / Web / CLI
+   -> Application::person_detail / search / tree / timeline
+      -> GenealogyRepository (trait)
+         -> SqliteStore
+            -> SQLite (WAL)
+```
+
+Les vues renvoyées (`PersonDetail`, `TreeView`, `TimelineView`) sont des
+structures applicatives, pas des entités de stockage. L'interface web les
+sérialise en JSON ; la TUI les rend directement.
+
+### Écriture humaine
+
+```text
+TUI / CLI
+   -> Application::create_person / create_event / ...
+      -> validation du domaine
+      -> construction d'un WriteBatch { operations, audit }
+         -> SqliteStore::commit
+            -> une transaction SQLite
+               (opérations + audit, tout ou rien)
+      -> publication d'un UiEvent
+```
+
+### Écriture proposée par l'IA
+
+```text
+texte utilisateur
+   -> Orchestrator -> ModelProvider
+      -> tool call "person.create" / "relationship.create" / ...
+         -> validation et construction de ProposedMutation
+            -> PropositionStore::insert_proposal
+               (statut pending, auteur ai:<provider>)
+   -> l'humain accepte
+      -> Application::accept_proposal
+         -> application via les services métier
+            (audit actor user-approved:<proposer>:<proposal_id>)
+```
+
+Les outils de lecture (`person.search`, `person.get`, `tree.render`,
+`timeline.render`) s'exécutent immédiatement. Les outils d'écriture ne
+produisent jamais de mutation directe.
+
+## Workspace
+
+| Crate | Contenu |
+| --- | --- |
+| `genea-domain` | `Person`, `Event`, `Relationship`, `Source`, `Assertion`, `Media`, dates, IDs, erreurs |
+| `genea-storage-api` | traits `GenealogyRepository`, `MediaStore`, `ConversationStore`, `ProposalStore`, `SearchProvider`, `EmbeddingStore` optionnel ; pagination ; suites de conformance |
+| `genea-storage-sqlite` | schéma hybride, migrations, transactions, audit, requêtes, sauvegarde |
+| `genea-media-local` | magasin local adressé par contenu |
+| `genea-ai-api` | `ModelProvider`, capacités, messages, outils, streaming, formats de sortie |
+| `genea-ai-fake` | moteur de règles déterministe pour tests et démonstration |
+| `genea-ai-openai` | adaptateur HTTP `/chat/completions` |
+| `genea-application` | services, commandes, propositions, arbre, chronologie, export |
+| `genea-orchestrator` | boucle de chat, registre d'outils, propositions |
+| `genea-extensions` | manifestes, permissions, décision de confiance, hôte stdio |
+| `genea-tui` | interface Ratatui/Crossterm |
+| `genea-web` | Axum, assets embarqués, API JSON, WebSocket, protections locales |
+| `genea-cli` | binaire `genea`, chargement de configuration, commandes |
+| `tests/e2e` | parcours complet : démo, chat, proposition, export, média, sauvegarde |
+| `extensions/examples/lifespan` | extension d'exemple et ses tests |
+
+## Stockage
+
+### Schéma hybride
+
+Chaque entité est représentée par une ligne dont les colonnes indexées
+portent l'identité, les clés de recherche et les jointures, tandis que la
+charge complète, validée par le domaine, est stockée en JSON. Ce compromis
+permet :
+
+- des index SQL classiques pour les noms, dates, participants et liens ;
+- aucune perte de champ lors de l'évolution du domaine ;
+- une lecture/écriture atomique de l'entité complète ;
+- des migrations explicites, sans reconstruire tout le modèle relationnel.
+
+Le schéma v1 contient : `people`, `person_names`, `events`,
+`event_participants`, `relationships`, `relationship_participants`, `sources`,
+`assertions`, `assertion_sources`, `media`, `media_links`, `audit_log`,
+`conversations`, `messages`, `proposals`, `schema_migrations`.
+
+### Transactions et concurrence
+
+- Toutes les écritures passent par `commit(WriteBatch)`.
+- Une seule connexion est protégée par un `Mutex` ; les appels sont exécutés
+  sur un thread bloquant via `spawn_blocking`. C'est adapté à un usage local
+  mono-utilisateur.
+- SQLite est configuré en WAL, `foreign_keys = ON`, `synchronous = NORMAL`.
+- Chaque entité porte une `revision` monotone. Les mises à jour fournissent
+  `expected_revision` ; une valeur obsolète renvoie un conflit.
+- Les suppressions sont des opérations explicites du dépôt, mais la CLI et les
+  interfaces n'exposent pas encore de suppression générale.
+
+### Audit et provenance
+
+Chaque lot porte une ou plusieurs entrées `AuditEntry` :
+
+```rust
+AuditEntry {
+    at, actor, action,
+    entity_kind, entity_id, details
+}
+```
+
+Les acteurs sont des chaînes stables : `user`, `ai:<provider>`,
+`user-approved:<proposer>:<proposal_id>`, `extension:<id>`. L'audit est écrit
+dans la même transaction que la mutation. Il n'est pas modifiable depuis les
+interfaces.
+
+### Migrations
+
+`MIGRATIONS` est une liste ordonnée `(version, SQL)`. Une migration déjà
+appliquée ne doit jamais être éditée : on ajoute un fichier et on incrémente la
+version. La table `schema_migrations` et `PRAGMA user_version` enregistrent
+l'état. `genea doctor` et `StoreStats` exposent la version courante.
+
+## Médias
+
+`LocalMediaStore` calcule le SHA-256 des octets, valide la clé sous forme de
+hash minuscule, écrit dans un fichier temporaire puis renomme atomiquement.
+L'objet final vit sous `<racine>/<deux premiers caractères>/<sha256>`. Aucun
+chemin fourni par l'utilisateur n'atteint le système de fichiers.
+
+Les métadonnées (`Media`) vivent dans SQLite et référencent l'objet par
+`storage_key` et `content_hash`. Les liens média → personne, événement, source
+ou assertion sont des lignes de `media_links`.
+
+## Interface web
+
+`genea-web` embarque les assets HTML/CSS/JS dans le binaire. Le serveur :
+
+- refuse de se lier à une adresse non loopback ;
+- vérifie l'en-tête `Host` et, s'il est présent, l'en-tête `Origin` ;
+- ajoute CSP, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer` et `Cache-Control: no-store` ;
+- n'expose que des routes de lecture ;
+- diffuse les changements via `/api/events` (WebSocket) à partir du `UiBus`
+  applicatif.
+
+Routes principales : `/`, `/app.js`, `/app.css`, `/api/health`, `/api/stats`,
+`/api/people`, `/api/people/{id}`, `/api/people/{id}/tree`, `/api/timeline`,
+`/api/sources`, `/api/proposals`, `/api/search`, `/api/audit`,
+`/api/media/{id}`, `/api/events`.
+
+## Frontière d'extension
+
+Le processus hôte :
+
+1. lit et valide le manifeste (données, jamais exécutées) ;
+2. exige une décision de confiance explicite ;
+3. résout un point d'entrée relatif au manifeste, ou un nom trouvé dans `PATH` ;
+4. lance le processus avec `kill_on_drop(true)` ;
+5. échange du JSON-RPC 2.0 délimité par des nouvelles lignes sur stdio ;
+6. impose un délai d'attente par requête (10 s par défaut) ;
+7. vérifie les permissions déclarées avant de transmettre des données.
+
+Détails : [`extension-protocol.md`](extension-protocol.md).
+
+## Décisions consignées
+
+- [ADR 0001](adr/0001-hexagonal-workspace.md) : workspace hexagonal pragmatique.
+- [ADR 0002](adr/0002-sqlite-hybrid-schema.md) : schéma SQLite hybride.
+- [ADR 0003](adr/0003-openai-compatible-provider.md) : pas de moteur GGUF
+  intégré, adaptateur compatible OpenAI.
+- [ADR 0004](adr/0004-human-approved-ai-writes.md) : écritures de l'IA
+  uniquement sous forme de propositions.
+- [ADR 0005](adr/0005-extension-trust-stdio.md) : confiance explicite et
+  JSON-RPC stdio.
+- [ADR 0006](adr/0006-read-only-loopback-web.md) : interface web locale en
+  lecture seule.

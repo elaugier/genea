@@ -1,0 +1,274 @@
+# genea
+
+Une généalogie locale, conversationnelle et vérifiable.
+
+`genea` est une application de généalogie « local-first » : les données restent
+dans une base SQLite et un répertoire de médias que vous contrôlez. L'interface
+principale est conversationnelle, mais toutes les opérations importantes
+existent aussi comme commandes explicites, sans modèle de langage.
+
+Ce dépôt contient un MVP fonctionnel, pas une maquette :
+
+- personnes, noms multiples, relations, événements, sources, assertions et
+  médias ;
+- recherche multi-entités et rendu d'un arbre familial sur plusieurs
+  générations ;
+- propositions d'écriture par l'assistant, **jamais appliquées sans
+  confirmation humaine** ;
+- interface terminal (Ratatui/Crossterm) et interface web locale en lecture
+  seule avec notifications WebSocket ;
+- export JSON, sauvegarde cohérente, journal d'audit et migrations versionnées ;
+- protocole d'extension JSON-RPC sur stdio, avec un exemple exécutable ;
+- fournisseur de modèle déterministe hors ligne et adaptateur compatible
+  OpenAI pour `llama-server`, Ollama ou une API distante consentie.
+
+## Démarrage rapide
+
+Prérequis : Rust 1.85 ou plus récent et un compilateur C pour `rusqlite`
+(`bundled`). Le reste ne demande ni GPU, ni service externe, ni modèle.
+
+```powershell
+cargo build --workspace
+cargo run -p genea-cli -- init --demo
+cargo run -p genea-cli -- tui
+```
+
+`init --demo` crée `genea.toml`, `data/genea.db`, `data/media`, puis charge un
+jeu de données entièrement fictif. Une proposition en attente est incluse pour
+montrer le circuit de confirmation.
+
+Pour l'interface web :
+
+```powershell
+cargo run -p genea-cli -- init --demo
+cargo run -p genea-cli -- serve
+# ouvrir http://127.0.0.1:7777
+```
+
+Le serveur refuse toute adresse non loopback. L'interface web est en lecture
+seule ; les écritures passent par le terminal, les propositions ou la CLI.
+
+### Conversation avec le fournisseur factice
+
+```powershell
+cargo run -p genea-cli -- ai chat "cherche Aurélie"
+cargo run -p genea-cli -- ai chat "arbre de Marcel Verdier"
+cargo run -p genea-cli -- ai chat "crée une personne Jeanne Martin"
+cargo run -p genea-cli -- proposals list --status pending
+cargo run -p genea-cli -- proposals accept <id>
+```
+
+Le fournisseur `fake` est un moteur de règles déterministe. Il ne s'agit pas
+d'un modèle de langage : il reconnaît quelques formulations françaises et
+anglaises et exerce le pipeline complet (outils, propositions, audit).
+
+## Commandes principales
+
+| Commande | Rôle |
+| --- | --- |
+| `genea init [--demo]` | crée la configuration, la base et les médias |
+| `genea doctor` | vérifie configuration et stockage, affiche les capacités du fournisseur |
+| `genea demo` | charge le jeu fictif (refusé si des personnes existent) |
+| `genea tui` | ouvre l'interface terminal |
+| `genea serve [--address 127.0.0.1:7777]` | démarre l'interface web locale |
+| `genea people list/show/add` | liste, consulte ou crée une personne |
+| `genea relationships add` | crée un lien parent/enfant, conjoint ou fratrie |
+| `genea events add` | crée un événement et ses participants |
+| `genea sources add` | crée une source documentaire |
+| `genea search <texte>` | recherche multi-entités |
+| `genea proposals list/accept/reject` | examine et décide les propositions |
+| `genea export [-o fichier]` | exporte toutes les données structurées en JSON |
+| `genea backup <destination>` | sauvegarde cohérente de SQLite |
+| `genea ext list/call` | lit ou exécute une extension approuvée |
+| `genea ai status/chat` | état du fournisseur, conversation sans TUI |
+
+Options globales : `--config <fichier>` (par défaut `./genea.toml` s'il
+existe), `--json` et `--verbose`. Les messages destinés à l'utilisateur sont en
+français ; les identifiants, codes et schémas JSON sont stables et en anglais.
+
+## Interface terminal
+
+Commandes explicites (aucune IA requise) :
+
+```text
+/aide                       cette aide
+/personnes [filtre]         liste ou recherche des personnes
+/personne <nom|id>          fiche complète
+/arbre [nom|id]             arbre (utilise la sélection courante)
+/chronologie [nom|id]       chronologie d'une personne, ou globale
+/sources                    liste des sources
+/propositions               toutes les propositions
+/accepter [id]              accepte une proposition
+/rejeter [id]               rejette une proposition
+/nouveau <nom>              crée une personne (action humaine directe)
+/relation <parent|conjoint|fratrie> <a> <b> [nature]
+/evenement <type> <nom> [date] [lieu]
+/source <titre> [type]
+/conversations              liste les conversations
+/nouvelle                   démarre une nouvelle conversation
+/etat                       état du stockage et du fournisseur
+/quitter                    quitte
+```
+
+Le texte libre est envoyé au fournisseur configuré. Ses écritures ne sont
+jamais appliquées directement : elles deviennent des propositions.
+
+## Configuration
+
+Le fichier par défaut est `genea.toml` dans le répertoire courant. Les chemins
+relatifs sont résolus par rapport au dossier du fichier de configuration. Un
+exemple commenté est fourni dans [`config/example.toml`](config/example.toml).
+
+```toml
+[storage]
+database = "data/genea.db"
+media = "data/media"
+
+[web]
+address = "127.0.0.1:7777"
+
+[ai]
+provider = "fake"              # ou "openai"
+base_url = "http://127.0.0.1:8080/v1"
+model = "local-model"
+api_key_env = "GENEA_API_KEY"  # nom de variable, jamais la clé elle-même
+allow_remote_data = false      # obligatoire pour un hôte non loopback
+timeout_secs = 120
+max_context_tokens = 4096
+max_output_tokens = 1024
+temperature = 0.2
+tool_calling = true
+structured_output = false
+vision = false
+
+[extensions]
+paths = []
+```
+
+Aucun secret n'est stocké dans le fichier : `api_key_env` désigne une variable
+d'environnement. Contacter un hôte de modèle non loopback exige
+`allow_remote_data = true`, après lecture de [`docs/security.md`](docs/security.md).
+
+Configuration locale avec `llama-server` :
+
+```powershell
+llama-server -m modele.gguf --port 8080
+$env:GENEA_API_KEY = "local"
+cargo run -p genea-cli -- ai status
+cargo run -p genea-cli -- ai chat "cherche Aurélie"
+```
+
+Avec ce réglage, `provider = "openai"`, `base_url = "http://127.0.0.1:8080/v1"`.
+Ollama expose une API compatible sur `http://127.0.0.1:11434/v1`. Voir
+[`docs/providers.md`](docs/providers.md).
+
+## Extensions
+
+Les manifestes sont des données : les charger n'exécute rien. Une extension ne
+démarre qu'après une décision de confiance explicite (`--approve` dans la CLI,
+`TrustDecision::Approved` dans le code). Le point d'entrée doit être relatif au
+répertoire du manifeste (ou un nom trouvé dans `PATH`), sans chemin absolu ni
+`..`. Les permissions de lecture sont vérifiées avant tout transfert de données.
+
+Exemple fourni : `extensions/examples/lifespan`, qui calcule une durée de vie à
+partir des événements de naissance et de décès.
+
+```powershell
+cargo build -p genea-extension-lifespan
+cargo run -p genea-cli -- ext list --manifest extensions/examples/lifespan/genea-extension.toml
+cargo run -p genea-cli -- ext call \
+  --manifest extensions/examples/lifespan/genea-extension.toml \
+  --tool lifespan.compute --person "Marcel Verdier" --approve \
+  --entrypoint target/debug/genea-extension-lifespan
+```
+
+Protocole, permissions et format des messages :
+[`docs/extension-protocol.md`](docs/extension-protocol.md).
+
+## Architecture du dépôt
+
+| Crate | Responsabilité |
+| --- | --- |
+| `genea-domain` | modèle métier pur, dates généalogiques, validation |
+| `genea-storage-api` | contrats stockage, propositions, recherche, conformance |
+| `genea-storage-sqlite` | implémentation SQLite, migrations, audit, sauvegarde |
+| `genea-media-local` | stockage de médias adressé par contenu (SHA-256) |
+| `genea-ai-api` | contrat fournisseur et capacités déclaratives |
+| `genea-ai-fake` | fournisseur déterministe hors ligne |
+| `genea-ai-openai` | adaptateur HTTP compatible OpenAI |
+| `genea-application` | services applicatifs, commandes, arbitrage, export |
+| `genea-orchestrator` | boucle de conversation, outils typés, propositions |
+| `genea-extensions` | manifestes, confiance, hôte JSON-RPC stdio |
+| `genea-tui` | interface terminal |
+| `genea-web` | serveur Axum embarqué, API lecture seule, WebSocket |
+| `genea-cli` | binaire `genea`, configuration et commandes |
+| `tests/e2e` | parcours complet de bout en bout |
+| `extensions/examples/lifespan` | extension d'exemple exécutable |
+
+Le domaine ne dépend ni de SQLite, ni du réseau, ni d'un fournisseur de modèle,
+ni d'une interface. Voir [`docs/architecture.md`](docs/architecture.md) et
+[`docs/domain-model.md`](docs/domain-model.md).
+
+## Documentation
+
+| Document | Contenu |
+| --- | --- |
+| [`docs/architecture.md`](docs/architecture.md) | couches, flux, schéma, frontières |
+| [`docs/domain-model.md`](docs/domain-model.md) | entités, dates, assertions, invariants |
+| [`docs/providers.md`](docs/providers.md) | fournisseur `fake`, `llama-server`, Ollama, capacités |
+| [`docs/extension-protocol.md`](docs/extension-protocol.md) | manifestes, permissions, JSON-RPC stdio |
+| [`docs/security.md`](docs/security.md) | modèle de menace, web local, secrets, extensions |
+| [`docs/adr/`](docs/adr/) | décisions d'architecture (0001 à 0006) |
+
+## Données et sauvegarde
+
+Par défaut :
+
+```text
+genea.toml
+data/genea.db        # SQLite en mode WAL, schéma versionné
+data/media/<xx>/<sha256>
+```
+
+- L'export JSON décrit toutes les entités structurées ; les octets des médias
+  restent dans le magasin local.
+- `genea backup <fichier>` utilise la sauvegarde SQLite pour produire une copie
+  cohérente même pendant une écriture.
+- Chaque écriture est un `WriteBatch` atomique : opérations et entrées d'audit
+  sont validées dans la même transaction.
+- Les mises à jour utilisent un numéro de révision ; une révision attendue
+  obsolète produit un conflit, pas un écrasement silencieux.
+
+## Qualité
+
+```powershell
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+```
+
+La politique de lint interdit `unsafe`, active Clippy `all` et `pedantic`, et
+les tests de conformité partagés peuvent être réutilisés par un autre
+fournisseur de stockage. Les tests d'intégration utilisent la vraie base SQLite
+et le vrai magasin de médias, sans mock réseau.
+
+## Limites factuelles du MVP
+
+- L'interface web est **en lecture seule** : pas d'édition dans le navigateur.
+- L'adaptateur compatible OpenAI ne diffuse pas encore les réponses en flux
+  (`streaming = false`), même si le contrat permet le streaming et que le
+  fournisseur factice l'implémente.
+- Il n'y a pas de moteur GGUF intégré : un modèle local doit être servi par
+  `llama-server`, Ollama ou un service compatible.
+- Pas d'import/export GEDCOM pour l'instant ; seul l'export JSON est fourni.
+- Les médias ne sont pas encore téléversés depuis l'interface web.
+- L'extension d'exemple ne reçoit que les données d'une personne et de ses
+  événements ; il n'existe pas encore de registre d'extensions distant.
+- L'interface utilisateur est en français ; la CLI et les documents de
+  conception sont en français, les identifiants et schémas en anglais.
+- Le premier build télécharge les dépendances Cargo ; ensuite, l'exécution ne
+  nécessite aucun réseau avec le fournisseur `fake`.
+
+## Licence
+
+MIT. Voir [`LICENSE`](LICENSE).

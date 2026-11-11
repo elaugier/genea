@@ -1,0 +1,10 @@
+# Manifeste d'exemple, volontairement portable : `genea ext call` accepte un
+# chemin d'exécutable explicite en développement (voir docs/extension-protocol.md).
+[extension]
+id = "lifespan"
+name = "Durée de vie (exemple)"
+version = "0.1.0"
+protocol_version = 1
+description = "Calcule une durée de vie à partir des événements de naissance et de décès."
+entrypoint = "genea-extension-lifespan"
+permissions = ["person:read", "event:read"]

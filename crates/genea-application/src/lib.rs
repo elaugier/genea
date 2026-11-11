@@ -1,0 +1,29 @@
+//! Application services for `genea`.
+//!
+//! This crate is the hexagon's inside: it coordinates the domain, storage
+//! contracts, media and search. Interfaces (TUI, web, CLI, AI orchestrator,
+//! extensions) depend on these services and never talk to `SQLite` directly.
+
+#![forbid(unsafe_code)]
+
+pub mod actor;
+pub mod clock;
+pub mod commands;
+pub mod demo;
+pub mod error;
+pub mod service;
+pub mod types;
+pub mod ui;
+
+pub use actor::Actor;
+pub use clock::{Clock, IdGenerator, SequenceIdGenerator, SystemClock, UuidGenerator};
+pub use commands::{
+    NewAssertion, NewEvent, NewMedia, NewPerson, NewRelationship, NewSource, ProposedMutation,
+};
+pub use error::{AppResult, ApplicationError};
+pub use service::{Application, ExportBundle, ExportMedia};
+pub use types::{
+    EventView, PersonDetail, PersonSummary, ProposalView, RelationshipView, SearchHitView,
+    SubjectDescription, TimelineEntry, TimelineView, TreeEdge, TreeNode, TreeView,
+};
+pub use ui::{UiBus, UiEvent};

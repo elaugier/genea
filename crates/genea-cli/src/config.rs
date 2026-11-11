@@ -1,0 +1,183 @@
+//! Configuration loading for the command line.
+//!
+//! Paths in the file are resolved relative to the configuration file, so a
+//! project directory can be moved without rewriting them. No secret is stored
+//! in the file: remote providers read their key from the named environment
+//! variable.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Config {
+    pub storage: StorageConfig,
+    pub web: WebConfig,
+    pub ai: AiConfig,
+    pub extensions: ExtensionsConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    pub database: PathBuf,
+    pub media: PathBuf,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            database: PathBuf::from("data/genea.db"),
+            media: PathBuf::from("data/media"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WebConfig {
+    pub address: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            address: "127.0.0.1:7777".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// `fake` (default, deterministic and offline) or `openai`.
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    /// Name of the environment variable holding the API key, if any.
+    pub api_key_env: Option<String>,
+    /// Required to contact a non-loopback model host.
+    pub allow_remote_data: bool,
+    pub timeout_secs: u64,
+    pub max_context_tokens: usize,
+    pub max_output_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub tool_calling: bool,
+    pub structured_output: bool,
+    pub vision: bool,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: "fake".to_owned(),
+            base_url: "http://127.0.0.1:8080/v1".to_owned(),
+            model: "local-model".to_owned(),
+            api_key_env: None,
+            allow_remote_data: false,
+            timeout_secs: 120,
+            max_context_tokens: 4096,
+            max_output_tokens: Some(1024),
+            temperature: Some(0.2),
+            tool_calling: true,
+            structured_output: false,
+            vision: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ExtensionsConfig {
+    /// Manifests known to this project. Loading a manifest never executes it.
+    pub paths: Vec<PathBuf>,
+}
+
+impl Config {
+    /// Loads a configuration file. Relative paths are resolved against its
+    /// parent directory.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("lecture de la configuration {}", path.display()))?;
+        let mut config: Self = toml::from_str(&text)
+            .with_context(|| format!("configuration TOML invalide : {}", path.display()))?;
+        let base = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        config.resolve_relative(&base);
+        Ok(config)
+    }
+
+    /// Loads `genea.toml` when it exists, otherwise returns built-in defaults.
+    pub fn load_optional(explicit: Option<&Path>) -> Result<Self> {
+        if let Some(path) = explicit {
+            Self::load(path)
+        } else {
+            let default = Path::new("genea.toml");
+            if default.exists() {
+                Self::load(default)
+            } else {
+                Ok(Self::default())
+            }
+        }
+    }
+
+    fn resolve_relative(&mut self, base: &Path) {
+        self.storage.database = resolve(base, &self.storage.database);
+        self.storage.media = resolve(base, &self.storage.media);
+        self.extensions.paths = self
+            .extensions
+            .paths
+            .iter()
+            .map(|path| resolve(base, path))
+            .collect();
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+}
+
+fn resolve(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_paths_are_resolved_against_the_config_directory() {
+        let mut config = Config::default();
+        config.resolve_relative(Path::new("project"));
+        assert_eq!(
+            config.storage.database,
+            PathBuf::from("project/data/genea.db")
+        );
+        assert_eq!(config.storage.media, PathBuf::from("project/data/media"));
+    }
+
+    #[test]
+    fn absolute_paths_are_preserved() {
+        let mut config = Config::default();
+        let absolute = std::env::temp_dir().join("genea-absolute.db");
+        config.storage.database = absolute.clone();
+        config.resolve_relative(Path::new("project"));
+        assert_eq!(config.storage.database, absolute);
+    }
+
+    #[test]
+    fn defaults_are_offline_and_local() {
+        let config = Config::default();
+        assert_eq!(config.ai.provider, "fake");
+        assert!(!config.ai.allow_remote_data);
+        assert!(config.web.address.starts_with("127.0.0.1:"));
+    }
+}

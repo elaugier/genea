@@ -1,0 +1,30 @@
+[package]
+name = "genea-orchestrator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Conversation orchestration and typed tool registry for genea"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+genea-ai-api = { path = "../genea-ai-api" }
+genea-application = { path = "../genea-application" }
+genea-domain = { path = "../genea-domain" }
+genea-storage-api = { path = "../genea-storage-api" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+genea-ai-fake = { path = "../genea-ai-fake" }
+genea-media-local = { path = "../genea-media-local" }
+genea-storage-sqlite = { path = "../genea-storage-sqlite" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

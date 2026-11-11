@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>genea — visualisation locale</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">◆</span>
+      <div>
+        <h1>genea</h1>
+        <p>Généalogie locale, conversationnelle et vérifiable</p>
+      </div>
+    </div>
+    <div class="topbar-status">
+      <span id="stats" class="chips" aria-live="polite">Chargement…</span>
+      <span id="live" class="live" data-state="connecting">Connexion…</span>
+    </div>
+  </header>
+
+  <div id="notice" class="notice" role="status" hidden></div>
+
+  <div class="shell">
+    <nav class="sidebar" aria-label="Sections">
+      <button class="nav-item is-active" data-view="people" type="button">Personnes</button>
+      <button class="nav-item" data-view="timeline" type="button">Chronologie</button>
+      <button class="nav-item" data-view="sources" type="button">Sources</button>
+      <button class="nav-item" data-view="proposals" type="button">Propositions <span id="proposal-count" class="badge" hidden></span></button>
+      <button class="nav-item" data-view="audit" type="button">Journal d’audit</button>
+      <div class="sidebar-note">
+        <p>Cette interface est en <strong>lecture seule</strong>.</p>
+        <p>Les écritures passent par le terminal, la CLI ou une proposition confirmée.</p>
+      </div>
+    </nav>
+
+    <main id="main" class="content" tabindex="-1">
+      <section id="view-people" class="view" aria-labelledby="people-title">
+        <div class="view-head">
+          <h2 id="people-title">Personnes</h2>
+          <div class="search">
+            <label class="sr-only" for="people-search">Rechercher une personne</label>
+            <input id="people-search" type="search" placeholder="Rechercher un nom, un lieu…" autocomplete="off">
+          </div>
+        </div>
+        <div class="split">
+          <div class="list-pane">
+            <p id="people-count" class="muted"></p>
+            <ul id="people-list" class="people-list"></ul>
+          </div>
+          <article id="person-detail" class="detail-pane">
+            <p class="empty">Sélectionnez une personne pour afficher sa fiche.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-timeline" class="view" aria-labelledby="timeline-title" hidden>
+        <div class="view-head">
+          <h2 id="timeline-title">Chronologie</h2>
+          <p id="timeline-subject" class="muted"></p>
+        </div>
+        <ol id="timeline" class="timeline"></ol>
+      </section>
+
+      <section id="view-sources" class="view" aria-labelledby="sources-title" hidden>
+        <div class="view-head"><h2 id="sources-title">Sources</h2></div>
+        <div id="sources" class="cards"></div>
+      </section>
+
+      <section id="view-proposals" class="view" aria-labelledby="proposals-title" hidden>
+        <div class="view-head">
+          <h2 id="proposals-title">Propositions</h2>
+          <p class="muted">Toute écriture proposée par l’assistant exige une confirmation humaine.</p>
+        </div>
+        <div id="proposals" class="cards"></div>
+      </section>
+
+      <section id="view-audit" class="view" aria-labelledby="audit-title" hidden>
+        <div class="view-head"><h2 id="audit-title">Journal d’audit</h2></div>
+        <div class="table-wrap">
+          <table id="audit" class="table">
+            <thead>
+              <tr><th>Date</th><th>Acteur</th><th>Action</th><th>Entité</th><th>Détails</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

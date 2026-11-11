@@ -1,0 +1,22 @@
+[package]
+name = "genea-media-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Content-addressed local filesystem media store for genea"
+
+[dependencies]
+async-trait.workspace = true
+genea-storage-api = { path = "../genea-storage-api" }
+hex.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

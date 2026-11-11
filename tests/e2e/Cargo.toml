@@ -1,0 +1,26 @@
+[package]
+name = "genea-e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "End-to-end integration tests for genea"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+genea-ai-api = { path = "../../crates/genea-ai-api" }
+genea-ai-fake = { path = "../../crates/genea-ai-fake" }
+genea-application = { path = "../../crates/genea-application" }
+genea-domain = { path = "../../crates/genea-domain" }
+genea-media-local = { path = "../../crates/genea-media-local" }
+genea-orchestrator = { path = "../../crates/genea-orchestrator" }
+genea-storage-api = { path = "../../crates/genea-storage-api" }
+genea-storage-sqlite = { path = "../../crates/genea-storage-sqlite" }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

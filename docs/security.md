@@ -1,0 +1,286 @@
+# Sécurité et vie privée
+
+## Modèle de menace
+
+`genea` est conçu pour un usage **local et mono-utilisateur**. Les actifs à
+protéger sont :
+
+- le contenu généalogique : identités, dates, lieux, relations, notes ;
+- les sources et les médias, potentiellement des documents de famille ;
+- l'historique des conversations et les propositions ;
+- les secrets d'accès aux fournisseurs de modèle distants.
+
+Le modèle ne suppose pas un serveur multi-tenant, ni une isolation entre
+utilisateurs du même compte système. Il cherche à empêcher :
+
+1. l'exposition accidentelle du serveur web sur le réseau ;
+2. l'envoi silencieux de données à un service distant ;
+3. l'exécution automatique d'une extension non approuvée ;
+4. l'écriture par l'IA sans confirmation humaine ;
+5. la fuite de secrets dans les fichiers de configuration ou les journaux.
+
+## Données au repos
+
+La base SQLite, les médias, les exports et les sauvegardes sont **en clair**.
+Il n'existe ni chiffrement de la base, ni coffre de clés dans ce MVP. La
+protection repose sur :
+
+- les droits du système de fichiers du compte utilisateur ;
+- le chiffrement de disque du système d'exploitation, s'il est activé ;
+- la conservation contrôlée des sauvegardes.
+
+Recommandations :
+
+- placer `data/` dans un répertoire accessible uniquement à votre compte ;
+- ne pas synchroniser `data/` vers un service tiers sans en évaluer les
+  conséquences ;
+- chiffrer les sauvegardes avant de les déplacer ;
+- traiter `genea export` et `genea backup` comme des copies sensibles.
+
+Le fichier `genea.toml` ne contient aucun secret. La clé d'API est lue dans la
+variable d'environnement nommée par `ai.api_key_env`. Elle n'est jamais écrite
+dans la base, dans l'export ou dans les journaux.
+
+## Interface web
+
+### Écoute loopback uniquement
+
+`genea_web::serve` refuse toute adresse dont l'IP n'est pas loopback :
+
+```text
+the web server may only bind to a loopback address, not 0.0.0.0
+```
+
+Cette vérification intervient **avant** `TcpListener::bind`. Il n'existe pas
+d'option pour écouter sur une interface LAN. Pour un accès à distance, utilisez
+un tunnel authentifié et chiffré dont vous maîtrisez la configuration ; ce
+n'est pas pris en charge par l'application.
+
+### Vérification de `Host`
+
+Chaque requête doit porter un en-tête `Host` dont l'autorité est exactement
+`localhost`, `127.0.0.1` ou `[::1]`, avec un port facultatif. Les autres
+autorités, y compris les noms qui résolvent vers la boucle locale, sont
+refusées avec HTTP 403. Cette règle protège contre le DNS rebinding : un nom de
+domaine contrôlé par un attaquant peut résoudre vers `127.0.0.1`, mais son
+en-tête `Host` ne sera pas accepté.
+
+### Vérification de `Origin`
+
+Si l'en-tête `Origin` est présent, son schéma doit être `http://` ou
+`https://` et son autorité doit satisfaire la même règle loopback. Une page
+distante ne peut donc pas déclencher une requête cross-origin acceptée.
+
+### En-têtes de réponse
+
+Toutes les réponses reçoivent :
+
+| En-tête | Valeur |
+| --- | --- |
+| `Content-Security-Policy` | `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `Referrer-Policy` | `no-referrer` |
+| `Cache-Control` | `no-store` |
+
+Les assets sont embarqués dans le binaire et servis depuis la même origine.
+Aucun script ou style distant n'est autorisé. L'interface ne peut pas être
+intégrée dans une iframe et ne met pas en cache les réponses sensibles.
+
+### Lecture seule
+
+Les routes HTTP sont exclusivement des lectures :
+
+```text
+/api/health  /api/stats  /api/people  /api/people/{id}
+/api/people/{id}/tree  /api/timeline  /api/sources
+/api/proposals  /api/search  /api/audit  /api/media/{id}  /api/events
+```
+
+Aucune route ne crée, ne modifie ou ne supprime une entité. Une requête `POST`
+sur une route inconnue ne trouve pas de handler. Les écritures passent par la
+TUI, la CLI ou l'acceptation explicite d'une proposition.
+
+### Absence d'authentification
+
+Le serveur n'a **pas** de mot de passe ni de jeton. La boucle locale n'est pas
+une frontière entre processus : tout programme local disposant d'un accès à la
+boucle locale peut se connecter à `127.0.0.1:7777`. Les protections `Host` et
+`Origin` visent les navigateurs et le DNS rebinding, pas un processus local
+malveillant. Ne lancez pas le serveur sur une machine partagée si les données
+sont sensibles.
+
+### WebSocket
+
+`/api/events` diffuse des `UiEvent` (entité créée ou mise à jour, proposition
+décidée) pour rafraîchir l'interface. Le canal est en lecture seule et suit les
+mêmes contrôles `Host`/`Origin`. Il ne transporte pas de commande d'écriture.
+
+## Fournisseurs de modèle
+
+### Fournisseur `fake`
+
+Aucun accès réseau, aucun fichier lu, aucun état conservé. C'est le choix par
+défaut et le seul nécessaire pour un fonctionnement entièrement hors ligne.
+
+### Hôte loopback
+
+Un serveur `llama-server` ou Ollama sur `127.0.0.1` ne nécessite pas
+`allow_remote_data`. Les données ne quittent pas la machine, mais elles sont
+tout de même transmises au processus local du serveur de modèle ; vérifiez
+l'origine de ce logiciel et son modèle.
+
+### Hôte distant
+
+Un hôte non loopback est refusé à la construction :
+
+```text
+refusing to contact non-loopback model host api.example.org:
+set ai.allow_remote_data = true after reviewing docs/security.md
+```
+
+Activer `allow_remote_data = true` autorise l'envoi :
+
+- du texte des messages de la conversation ;
+- des résultats des outils de lecture (personnes, événements, arbre,
+  chronologie) ;
+- des pièces jointes, si `vision = true` et qu'une interface en fournit ;
+- du nom de modèle et des paramètres de génération.
+
+Cela peut inclure des données personnelles de personnes vivantes. N'activez
+cette option qu'avec un service dont les conditions, la conservation et la
+localisation vous conviennent. Utilisez HTTPS pour un hôte distant.
+
+L'URL de base est validée : schéma `http` ou `https` uniquement, hôte présent.
+Un certificat invalide provoque une erreur de transport ; il n'existe pas
+d'option pour désactiver la vérification TLS.
+
+### Clés d'API
+
+- `api_key_env` contient un **nom de variable**, jamais la valeur.
+- La clé est envoyée uniquement en en-tête `Authorization: Bearer` au serveur
+  configuré.
+- Elle n'apparaît pas dans les messages d'erreur produits par l'application.
+- Évitez de la passer sur la ligne de commande, où elle serait visible dans
+  l'historique du shell. Préférez une variable d'environnement de session ou un
+  gestionnaire de secrets.
+
+### Journaux
+
+Les journaux de tracing enregistrent les identifiants, méthodes, statuts et
+durées. Ils ne journalisent pas le contenu des conversations. Les erreurs HTTP
+du fournisseur incluent un extrait du corps de réponse (2000 caractères
+maximum) ; un service distant pourrait y refléter des données sensibles.
+Traitez les journaux avec la même prudence que les données.
+
+### Écritures proposées
+
+Un modèle ne peut jamais écrire directement. Les outils d'écriture produisent
+une `ProposedMutation` persistée avec le statut `pending`. L'acceptation passe
+par un service applicatif et inscrit dans l'audit l'acteur
+`user-approved:<proposer>:<proposal_id>`. Rejeter une proposition ne modifie
+aucune entité. Voir l'ADR [0004](adr/0004-human-approved-ai-writes.md).
+
+## Extensions
+
+### Confiance explicite
+
+Un manifeste est une donnée. `ExtensionManifest::load` ne lance aucun
+processus. `ExtensionHost::launch` exige `TrustDecision::Approved` ; la CLI
+exige `--approve`. Une extension refusée produit une erreur avant `spawn`.
+
+### Processus non isolé
+
+Une extension approuvée s'exécute comme un processus enfant avec les privilèges
+de votre compte. Elle peut lire les fichiers auxquels vous avez accès, ouvrir
+des sockets et écrire sur le disque. **Le protocole n'est pas un bac à sable.**
+Les permissions limitent ce que l'hôte lui transmet, pas ce que le processus
+peut faire. N'approuvez qu'un code que vous avez examiné ou dont vous trustez
+la source.
+
+### Restrictions de manifeste
+
+- Pas de point d'entrée absolu.
+- Pas de composant `..`.
+- Pas de caractère de contrôle.
+- Identifiant restreint à un jeu de caractères sûr.
+- Version de protocole exacte (`1`).
+- Permissions inconnues refusées.
+
+Un chemin explicite (`--entrypoint`, `launch_with_entrypoint`) est une facilité
+de développement qui peut désigner un binaire arbitraire. Il reste soumis à
+`--approve` et ne doit pas être exposé à une entrée non fiable.
+
+### Données transmises
+
+`call_person_tool` vérifie `person:read` et `event:read` avant de construire le
+contexte. Le contexte contient l'identité, le nom, le sexe, les notes,
+les événements et leurs participants. Il ne contient ni chemins de fichiers, ni
+adresses, ni secrets, ni autres personnes. Une permission manquante produit
+`PermissionDenied` et aucun envoi.
+
+### Délais et cycle de vie
+
+Chaque requête a un délai (10 s par défaut). Le processus est tué à la
+destruction de l'hôte (`kill_on_drop`), et `shutdown` laisse deux secondes
+avant une terminaison forcée. Une extension qui ne répond pas ne peut pas
+bloquer indéfiniment l'appelant.
+
+## Médias
+
+Le magasin local est adressé par contenu :
+
+1. les octets sont hachés en SHA-256 ;
+2. la clé doit être un hash hexadécimal minuscule valide ;
+3. l'écriture se fait dans un fichier temporaire puis par renommage atomique ;
+4. l'objet final vit sous `<racine>/<deux premiers caractères>/<sha256>`.
+
+Aucun chemin fourni par l'utilisateur ou par une extension n'atteint
+directement le système de fichiers. Le endpoint `/api/media/{id}` ne prend
+qu'un identifiant de média ; la clé de stockage est lue dans la base, jamais
+dans l'URL. Le nom de fichier téléchargé est assaini avant d'être placé dans
+`Content-Disposition`.
+
+Les médias ne sont pas téléversés depuis l'interface web dans le MVP. Le
+contenu est servi avec le type MIME enregistré et `nosniff`.
+
+## Audit et provenance
+
+Chaque lot d'écriture contient ses entrées d'audit et est validé dans la même
+transaction SQLite que les mutations. Les acteurs sont des chaînes stables :
+
+- `user` : action humaine directe ;
+- `ai:<provider>` : proposition d'un modèle ;
+- `user-approved:<proposer>:<proposal_id>` : acceptation humaine ;
+- `extension:<id>` : réservé aux intégrations futures.
+
+L'audit n'est pas modifiable depuis les interfaces web ou TUI. Il ne protège
+pas contre une modification directe du fichier SQLite par quelqu'un qui a accès
+au compte.
+
+## Chaîne d'approvisionnement et réseau
+
+- Les dépendances Rust sont déclarées et verrouillées par `Cargo.lock`.
+- Aucun crate n'active `unsafe` ; le workspace interdit `unsafe_code`.
+- Le fournisseur `fake` ne fait aucun accès réseau.
+- L'adaptateur OpenAI n'appelle que l'URL configurée.
+- Le serveur web n'émet aucune requête sortante.
+- Le premier build télécharge les dépendances Cargo ; ensuite, l'exécution hors
+  ligne avec `fake` ne nécessite aucun réseau.
+
+## Limites factuelles
+
+- Pas de chiffrement au repos, ni de base chiffrée, ni de coffre de clés.
+- Pas d'authentification HTTP ; tout processus local peut lire l'interface.
+- Pas de bac à sable pour les extensions approuvées.
+- Pas de signature ni de vérification d'intégrité des manifestes.
+- Pas de limitation de débit ni de verrouillage de compte.
+- Pas de politique de rétention ou d'effacement automatique des conversations.
+- Pas d'import de fichiers non fiables (GEDCOM, médias) dans le MVP ; les
+  protections correspondantes restent à concevoir.
+- `allow_remote_data` est un consentement global, pas une liste d'hôtes
+  autorisés ; changez `base_url` avec la même prudence.
+
+Signaler une vulnérabilité : aucun canal de divulgation dédié n'est encore
+défini pour ce MVP. En attendant, documentez le problème avec une reproduction
+minimale et ne publiez pas de données généalogiques réelles.

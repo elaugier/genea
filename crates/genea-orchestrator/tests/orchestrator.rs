@@ -1,0 +1,293 @@
+//! End-to-end tests of the conversation loop with the deterministic provider.
+//! These tests exercise the real application services, `SQLite` and local media.
+
+use std::sync::Arc;
+
+use genea_ai_fake::FakeProvider;
+use genea_application::demo::seed_demo;
+use genea_application::{Actor, Application};
+use genea_media_local::LocalMediaStore;
+use genea_orchestrator::tools::{ToolContext, ToolRegistry};
+use genea_orchestrator::{ChatOutcome, Orchestrator};
+use genea_storage_sqlite::SqliteStore;
+use tempfile::TempDir;
+
+struct Harness {
+    application: Arc<Application>,
+    orchestrator: Orchestrator,
+    _directory: TempDir,
+}
+
+async fn harness() -> Harness {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite"));
+    let media = Arc::new(
+        LocalMediaStore::open(directory.path().join("media"))
+            .await
+            .expect("media"),
+    );
+    let application = Arc::new(Application::new(
+        store.clone(),
+        media,
+        store.clone(),
+        store.clone(),
+        store,
+    ));
+    application.migrate().await.expect("migrate");
+    let orchestrator = Orchestrator::new(application.clone(), Arc::new(FakeProvider::new()));
+    Harness {
+        application,
+        orchestrator,
+        _directory: directory,
+    }
+}
+
+fn tool_names(outcome: &ChatOutcome) -> Vec<&str> {
+    outcome
+        .tool_calls
+        .iter()
+        .map(|trace| trace.name.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_registry_exposes_nine_typed_tools() {
+    let registry = ToolRegistry::standard();
+    let mut names: Vec<_> = registry.specs().into_iter().map(|spec| spec.name).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "event.create",
+            "person.create",
+            "person.get",
+            "person.search",
+            "relationship.create",
+            "source.attach",
+            "source.create",
+            "timeline.render",
+            "tree.render",
+        ]
+    );
+    for spec in registry.specs() {
+        assert_eq!(spec.parameters["type"], "object");
+        assert!(!spec.description.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn search_is_answered_from_data_and_stored_in_history() {
+    let harness = harness().await;
+    seed_demo(&harness.application).await.expect("seed");
+    let outcome = harness
+        .orchestrator
+        .chat(None, "cherche Aurélie")
+        .await
+        .expect("chat");
+    assert_eq!(tool_names(&outcome), vec!["person.search"]);
+    assert!(
+        outcome.reply.contains("Aurélie Verdier"),
+        "{}",
+        outcome.reply
+    );
+    assert!(outcome.proposals.is_empty());
+    assert!(outcome.usage.input_tokens > 0);
+
+    let messages = harness
+        .application
+        .conversation_messages(&outcome.conversation_id)
+        .await
+        .expect("history");
+    assert_eq!(messages.len(), 4, "user, tool call, tool result, answer");
+    let conversation = harness
+        .application
+        .get_conversation(&outcome.conversation_id)
+        .await
+        .expect("get")
+        .expect("exists");
+    assert_eq!(conversation.title, "cherche Aurélie");
+}
+
+#[tokio::test]
+async fn tree_flow_chains_search_then_render() {
+    let harness = harness().await;
+    seed_demo(&harness.application).await.expect("seed");
+    let outcome = harness
+        .orchestrator
+        .chat(None, "arbre de Nour")
+        .await
+        .expect("chat");
+    assert_eq!(
+        tool_names(&outcome),
+        vec!["person.search", "tree.render"],
+        "reply: {}",
+        outcome.reply
+    );
+    assert!(outcome.reply.contains("Arbre de Nour Haddad"));
+    assert!(outcome.reply.contains("fournisseur factice"));
+    assert!(outcome.proposals.is_empty());
+}
+
+#[tokio::test]
+async fn timeline_flow_chains_search_then_render() {
+    let harness = harness().await;
+    seed_demo(&harness.application).await.expect("seed");
+    let outcome = harness
+        .orchestrator
+        .chat(None, "chronologie de Marcel")
+        .await
+        .expect("chat");
+    assert_eq!(
+        tool_names(&outcome),
+        vec!["person.search", "timeline.render"]
+    );
+    assert!(outcome.reply.contains("Chronologie de Marcel Verdier"));
+}
+
+#[tokio::test]
+async fn a_global_timeline_needs_no_person() {
+    let harness = harness().await;
+    seed_demo(&harness.application).await.expect("seed");
+    let outcome = harness
+        .orchestrator
+        .chat(None, "chronologie")
+        .await
+        .expect("chat");
+    assert_eq!(tool_names(&outcome), vec!["timeline.render"]);
+    assert!(outcome.reply.contains("Chronologie générale"));
+}
+
+#[tokio::test]
+async fn model_writes_become_proposals_and_do_not_touch_data() {
+    let harness = harness().await;
+    seed_demo(&harness.application).await.expect("seed");
+    let before = harness.application.stats().await.expect("stats").people;
+    let outcome = harness
+        .orchestrator
+        .chat(None, "crée une personne Camille Test")
+        .await
+        .expect("chat");
+    assert_eq!(tool_names(&outcome), vec!["person.create"]);
+    assert_eq!(outcome.proposals.len(), 1);
+    assert_eq!(
+        outcome.proposals[0].status,
+        genea_storage_api::ProposalStatus::Pending
+    );
+    assert_eq!(outcome.proposals[0].actor, "ai:fake");
+    assert!(outcome.reply.contains("attend votre confirmation"));
+
+    let after = harness.application.stats().await.expect("stats").people;
+    assert_eq!(before, after, "a proposal must not create data");
+
+    harness
+        .application
+        .accept_proposal(&outcome.proposals[0].id, &Actor::user())
+        .await
+        .expect("accept");
+    let accepted = harness.application.stats().await.expect("stats").people;
+    assert_eq!(accepted, before + 1);
+}
+
+#[tokio::test]
+async fn continuing_a_conversation_keeps_its_history() {
+    let harness = harness().await;
+    seed_demo(&harness.application).await.expect("seed");
+    let first = harness
+        .orchestrator
+        .chat(None, "cherche Aurélie")
+        .await
+        .expect("first");
+    let second = harness
+        .orchestrator
+        .chat(Some(&first.conversation_id), "arbre de Nour")
+        .await
+        .expect("second");
+    assert_eq!(second.conversation_id, first.conversation_id);
+    let messages = harness
+        .application
+        .conversation_messages(&first.conversation_id)
+        .await
+        .expect("history");
+    assert_eq!(messages.len(), 10);
+}
+
+#[tokio::test]
+async fn unknown_conversation_is_reported() {
+    let harness = harness().await;
+    let error = harness
+        .orchestrator
+        .chat(Some("missing-conversation"), "bonjour")
+        .await
+        .expect_err("must fail");
+    assert!(error.to_string().contains("missing-conversation"));
+}
+
+#[tokio::test]
+async fn direct_tool_invocation_returns_structured_data_and_errors() {
+    let harness = harness().await;
+    let demo = seed_demo(&harness.application).await.expect("seed");
+    let context = ToolContext {
+        application: harness.application.as_ref(),
+        proposer: &Actor::ai("fake"),
+        conversation_id: None,
+    };
+    let registry = ToolRegistry::standard();
+    let outcome = registry
+        .execute(
+            "person.get",
+            serde_json::json!({"person_id": demo.root.to_string()}),
+            &context,
+        )
+        .await
+        .expect("person.get");
+    assert_eq!(
+        outcome.data["person"]["names"][0]["value"],
+        "Aurélie Verdier"
+    );
+    assert!(outcome.proposal.is_none());
+
+    let missing = registry
+        .execute("person.get", serde_json::json!({}), &context)
+        .await;
+    assert!(matches!(
+        missing,
+        Err(genea_orchestrator::error::ToolError::InvalidArguments { .. })
+    ));
+
+    let unknown = registry
+        .execute("person.explode", serde_json::json!({}), &context)
+        .await;
+    assert!(matches!(
+        unknown,
+        Err(genea_orchestrator::error::ToolError::UnknownTool(_))
+    ));
+
+    let invalid_date = registry
+        .execute(
+            "event.create",
+            serde_json::json!({
+                "kind": "naissance",
+                "participant_ids": [demo.root.to_string()],
+                "date": "not-a-date"
+            }),
+            &context,
+        )
+        .await;
+    assert!(invalid_date.is_err());
+}
+
+#[tokio::test]
+async fn invoke_tool_creates_a_proposal_without_a_model() {
+    let harness = harness().await;
+    let outcome = harness
+        .orchestrator
+        .invoke_tool(
+            "source.create",
+            serde_json::json!({"title": "Registre fictif"}),
+            None,
+        )
+        .await
+        .expect("invoke");
+    assert!(outcome.proposal.is_some());
+    assert_eq!(harness.application.stats().await.expect("stats").sources, 0);
+}

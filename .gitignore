@@ -1,0 +1,11 @@
+/target
+/data
+*.db
+*.db-shm
+*.db-wal
+/models/*.gguf
+/models/*.bin
+.env
+/backups
+.DS_Store
+genea.toml

@@ -1,0 +1,58 @@
+use genea_domain::DomainError;
+use genea_storage_api::StorageError;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ApplicationError {
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+
+    #[error("{kind} not found: {id}")]
+    NotFound { kind: &'static str, id: String },
+
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    #[error("proposal {0} is not pending")]
+    ProposalNotPending(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("serialisation error: {0}")]
+    Serialization(String),
+}
+
+impl ApplicationError {
+    #[must_use]
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Domain(error) => error.user_message(),
+            Self::Storage(StorageError::NotFound { kind, id }) => {
+                format!("{kind} introuvable : {id}")
+            }
+            Self::Storage(error) => error.to_string(),
+            Self::NotFound { kind, id } => format!("{kind} introuvable : {id}"),
+            Self::InvalidInput(message) | Self::Conflict(message) => message.clone(),
+            Self::ProposalNotPending(id) => {
+                format!("La proposition {id} a déjà été traitée.")
+            }
+            Self::Io(error) => format!("Erreur de fichier : {error}"),
+            Self::Serialization(message) => format!("Erreur de sérialisation : {message}"),
+        }
+    }
+}
+
+impl From<serde_json::Error> for ApplicationError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serialization(error.to_string())
+    }
+}
+
+pub type AppResult<T> = std::result::Result<T, ApplicationError>;
