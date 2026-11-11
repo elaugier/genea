@@ -140,6 +140,7 @@ temperature = 0.2
 tool_calling = true
 structured_output = false
 vision = false
+streaming = true
 
 [extensions]
 paths = []
@@ -255,9 +256,9 @@ et le vrai magasin de médias, sans mock réseau.
 ## Limites factuelles du MVP
 
 - L'interface web est **en lecture seule** : pas d'édition dans le navigateur.
-- L'adaptateur compatible OpenAI ne diffuse pas encore les réponses en flux
-  (`streaming = false`), même si le contrat permet le streaming et que le
-  fournisseur factice l'implémente.
+- L'adaptateur compatible OpenAI implémente le streaming SSE
+  (`ai.streaming`), mais l'orchestrateur et les interfaces consomment encore
+  la réponse complète via `generate`.
 - Il n'y a pas de moteur GGUF intégré : un modèle local doit être servi par
   `llama-server`, Ollama ou un service compatible.
 - Pas d'import/export GEDCOM pour l'instant ; seul l'export JSON est fourni.

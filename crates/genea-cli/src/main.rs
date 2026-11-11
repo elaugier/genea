@@ -425,6 +425,7 @@ fn build_provider(config: &AiConfig) -> Result<Arc<dyn ModelProvider>> {
                 structured_output: config.structured_output,
                 vision: config.vision,
                 timeout_secs: config.timeout_secs,
+                streaming: config.streaming,
             })
             .context("configuration du fournisseur OpenAI compatible")?;
             Ok(Arc::new(provider))

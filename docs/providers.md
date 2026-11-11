@@ -121,6 +121,7 @@ temperature = 0.2
 tool_calling = true
 structured_output = false
 vision = false
+streaming = true
 ```
 
 - `base_url` doit commencer par `http://` ou `https://` et désigner la racine de
@@ -128,10 +129,16 @@ vision = false
 - `api_key_env` contient un **nom de variable d'environnement**, jamais la clé.
   Si la variable est déclarée mais absente, la CLI s'arrête avec une erreur.
   La clé est envoyée en `Authorization: Bearer`.
-- `tool_calling`, `structured_output` et `vision` doivent refléter ce que le
-  serveur configuré sait réellement faire. Les activer à tort produit des
-  erreurs explicites côté adaptateur ou côté serveur, pas une dégradation
+- `tool_calling`, `structured_output`, `vision` et `streaming` doivent refléter
+  ce que le serveur configuré sait réellement faire. Les activer à tort produit
+  des erreurs explicites côté adaptateur ou côté serveur, pas une dégradation
   silencieuse.
+- `streaming` utilise les server-sent events (`stream: true` et
+  `stream_options.include_usage`). Les deltas de texte sont relayés en
+  `StreamEvent::TextDelta`, les appels d'outils fragmentés sont réassemblés,
+  puis un événement `Completed` porte la réponse finale. Mettre
+  `streaming = false` pour les points de terminaison qui refusent le paramètre
+  `stream`.
 
 ### `llama-server`
 
@@ -234,9 +241,9 @@ Le domaine, le stockage et l'orchestrateur ne changent pas.
 
 ## Limites actuelles
 
-- L'adaptateur compatible OpenAI ne diffuse pas les réponses en flux :
-  `streaming = false`, et `ModelProvider::stream` renvoie `Unsupported`. Le
-  contrat et le fournisseur `fake` implémentent déjà le streaming.
+- L'adaptateur compatible OpenAI implémente le streaming SSE ; l'orchestrateur
+  utilise encore `generate` (réponse complète) et ne consomme pas encore le
+  flux incrémental côté interface.
 - Aucun moteur GGUF n'est intégré ; un serveur externe est requis.
 - `vision` transmet les images en `data:` URL si le serveur l'accepte ; aucune
   interface du MVP ne joint d'image à une conversation.

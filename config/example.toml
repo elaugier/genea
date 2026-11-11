@@ -43,6 +43,8 @@ temperature = 0.2
 tool_calling = true
 structured_output = false
 vision = false
+# Streaming SSE. À mettre à false si le point de terminaison le refuse.
+streaming = true
 
 [extensions]
 # Manifestes connus de ce projet. Les charger n'exécute jamais l'extension.

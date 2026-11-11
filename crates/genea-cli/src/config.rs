@@ -67,6 +67,8 @@ pub struct AiConfig {
     pub tool_calling: bool,
     pub structured_output: bool,
     pub vision: bool,
+    /// Server-sent events streaming for providers that support it.
+    pub streaming: bool,
 }
 
 impl Default for AiConfig {
@@ -84,6 +86,7 @@ impl Default for AiConfig {
             tool_calling: true,
             structured_output: false,
             vision: false,
+            streaming: true,
         }
     }
 }

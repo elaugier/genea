@@ -9,13 +9,16 @@
 //! It is not a GGUF runtime by itself. See `docs/providers.md` and ADR 0003 for
 //! the rationale and the concrete local setup.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::{Stream, StreamExt};
 use genea_ai_api::{
-    AiError, AiResult, ChatMessage, FinishReason, GenerateRequest, GenerateResponse,
-    ModelCapabilities, ModelProvider, ResponseFormat, Role, ToolCall, Usage,
+    AiError, AiResult, ChatMessage, EventStream, FinishReason, GenerateRequest, GenerateResponse,
+    ModelCapabilities, ModelProvider, ResponseFormat, Role, StreamEvent, ToolCall, Usage,
 };
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -35,6 +38,9 @@ pub struct OpenAiConfig {
     pub structured_output: bool,
     pub vision: bool,
     pub timeout_secs: u64,
+    /// Server-sent events streaming. Disable for endpoints that reject the
+    /// `stream` parameter.
+    pub streaming: bool,
 }
 
 impl Default for OpenAiConfig {
@@ -51,6 +57,7 @@ impl Default for OpenAiConfig {
             structured_output: false,
             vision: false,
             timeout_secs: 120,
+            streaming: true,
         }
     }
 }
@@ -98,11 +105,11 @@ impl OpenAiCompatibleProvider {
                 model: config.model,
                 max_context_tokens: config.max_context_tokens,
                 max_output_tokens: config.max_output_tokens,
-                streaming: false,
                 tool_calling: config.tool_calling,
                 structured_output: config.structured_output,
                 vision: config.vision,
                 audio: false,
+                streaming: config.streaming,
             },
             temperature: config.temperature,
             vision: config.vision,
@@ -241,17 +248,10 @@ impl OpenAiCompatibleProvider {
                 });
             }
         }
-        let finish_reason = match choice
+        let finish_reason = choice
             .get("finish_reason")
             .and_then(Value::as_str)
-            .unwrap_or("stop")
-        {
-            "stop" => FinishReason::Stop,
-            "length" => FinishReason::Length,
-            "tool_calls" => FinishReason::ToolCalls,
-            "content_filter" => FinishReason::ContentFilter,
-            _ => FinishReason::Other,
-        };
+            .map_or(FinishReason::Stop, parse_finish_reason);
         Ok(GenerateResponse {
             message: ChatMessage {
                 role: Role::Assistant,
@@ -331,6 +331,202 @@ fn wire_message(message: &ChatMessage, vision: bool) -> AiResult<Value> {
     Ok(wire)
 }
 
+fn parse_finish_reason(reason: &str) -> FinishReason {
+    match reason {
+        "stop" => FinishReason::Stop,
+        "length" => FinishReason::Length,
+        "tool_calls" => FinishReason::ToolCalls,
+        "content_filter" => FinishReason::ContentFilter,
+        _ => FinishReason::Other,
+    }
+}
+
+/// Incremental tool call assembled from streamed `delta.tool_calls` fragments.
+#[derive(Debug, Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Incremental decoder for the `OpenAI` server-sent-events format.
+///
+/// Feed raw bytes with [`SseDecoder::push_bytes`]; complete SSE events are
+/// translated into [`StreamEvent`]s. Call [`SseDecoder::finish`] once the
+/// transport ends to flush the terminal `Completed` event. This type is pure
+/// (no I/O) so the wire format can be unit-tested without a server.
+#[derive(Debug, Default)]
+struct SseDecoder {
+    buffer: Vec<u8>,
+    data_lines: Vec<String>,
+    content: String,
+    tool_calls: BTreeMap<usize, PartialToolCall>,
+    finish_reason: Option<FinishReason>,
+    usage: Usage,
+    completed: bool,
+}
+
+impl SseDecoder {
+    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
+        if self.completed {
+            return Vec::new();
+        }
+        self.buffer.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let raw: Vec<u8> = self.buffer.drain(..=position).collect();
+            let line = String::from_utf8_lossy(&raw);
+            self.handle_line(line.trim_end_matches(['\r', '\n']), &mut events);
+        }
+        events
+    }
+
+    /// Flushes any pending bytes and emits the terminal `Completed` event.
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        if self.completed {
+            return Vec::new();
+        }
+        self.completed = true;
+        let mut events = Vec::new();
+        if !self.buffer.is_empty() {
+            let rest = std::mem::take(&mut self.buffer);
+            let text = String::from_utf8_lossy(&rest);
+            for line in text.lines() {
+                self.handle_line(line.trim_end_matches('\r'), &mut events);
+            }
+            self.dispatch(&mut events);
+        }
+        let mut tool_calls = Vec::new();
+        for (_, partial) in std::mem::take(&mut self.tool_calls) {
+            let arguments = if partial.arguments.trim().is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_str(&partial.arguments) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        events.push(StreamEvent::Error {
+                            message: format!(
+                                "tool call {} returned invalid JSON arguments: {error}",
+                                partial.name
+                            ),
+                        });
+                        continue;
+                    }
+                }
+            };
+            tool_calls.push(ToolCall {
+                id: if partial.id.is_empty() {
+                    format!("call-{}", tool_calls.len())
+                } else {
+                    partial.id
+                },
+                name: partial.name,
+                arguments,
+            });
+        }
+        let finish_reason = self.finish_reason.unwrap_or(if tool_calls.is_empty() {
+            FinishReason::Stop
+        } else {
+            FinishReason::ToolCalls
+        });
+        events.push(StreamEvent::Completed {
+            response: GenerateResponse {
+                message: ChatMessage {
+                    role: Role::Assistant,
+                    content: std::mem::take(&mut self.content),
+                    tool_calls,
+                    tool_call_id: None,
+                    attachments: Vec::new(),
+                },
+                usage: self.usage,
+                finish_reason,
+            },
+        });
+        events
+    }
+
+    fn handle_line(&mut self, line: &str, events: &mut Vec<StreamEvent>) {
+        if line.is_empty() {
+            self.dispatch(events);
+        } else if let Some(payload) = line.strip_prefix("data:") {
+            self.data_lines.push(payload.trim_start().to_owned());
+        }
+        // `event:`, `id:` and comment lines carry no payload we need.
+    }
+
+    fn dispatch(&mut self, events: &mut Vec<StreamEvent>) {
+        if self.data_lines.is_empty() {
+            return;
+        }
+        let payload = self.data_lines.join("\n");
+        self.data_lines.clear();
+        let payload = payload.trim();
+        if payload == "[DONE]" {
+            return;
+        }
+        match serde_json::from_str::<Value>(payload) {
+            Ok(chunk) => self.handle_chunk(&chunk, events),
+            Err(error) => events.push(StreamEvent::Error {
+                message: format!("invalid SSE payload from model endpoint: {error}"),
+            }),
+        }
+    }
+
+    fn handle_chunk(&mut self, chunk: &Value, events: &mut Vec<StreamEvent>) {
+        if let Some(usage) = chunk.get("usage") {
+            self.usage.input_tokens = usage
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.usage.input_tokens);
+            self.usage.output_tokens = usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.usage.output_tokens);
+        }
+        let Some(choice) = chunk.pointer("/choices/0") else {
+            return;
+        };
+        if let Some(delta) = choice.get("delta") {
+            if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    self.content.push_str(text);
+                    events.push(StreamEvent::TextDelta {
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let partial = self.tool_calls.entry(index).or_default();
+                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                        partial.id.push_str(id);
+                    }
+                    if let Some(function) = call.get("function") {
+                        if let Some(name) = function.get("name").and_then(Value::as_str) {
+                            partial.name.push_str(name);
+                        }
+                        if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                            partial.arguments.push_str(arguments);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(parse_finish_reason(reason));
+        }
+    }
+}
+
+/// State driving the SSE byte stream inside `futures::stream::unfold`.
+struct SseStreamState {
+    inner: Pin<Box<dyn Stream<Item = std::result::Result<Vec<u8>, String>> + Send>>,
+    decoder: SseDecoder,
+    queue: VecDeque<StreamEvent>,
+    ended: bool,
+}
+
 fn is_loopback(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
@@ -379,6 +575,73 @@ impl ModelProvider for OpenAiCompatibleProvider {
             ))
         })?;
         Self::parse_response(&value)
+    }
+
+    async fn stream(&self, request: GenerateRequest) -> AiResult<EventStream> {
+        if !self.capabilities.streaming {
+            return Err(AiError::Unsupported(
+                "streaming is disabled in the provider configuration".to_owned(),
+            ));
+        }
+        let mut body = self.build_body(&request)?;
+        body["stream"] = Value::Bool(true);
+        // Requests real token usage in the final chunk; servers that ignore
+        // this option simply report zero usage.
+        body["stream_options"] = json!({"include_usage": true});
+        let mut builder = self.client.post(&self.endpoint).json(&body);
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+        let response = builder.send().await.map_err(|error| {
+            AiError::Transport(format!("could not reach {}: {error}", self.endpoint))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response
+                .text()
+                .await
+                .map_err(|error| AiError::Transport(error.to_string()))?;
+            let preview: String = text.chars().take(2000).collect();
+            return Err(AiError::Provider(format!(
+                "model endpoint returned HTTP {status}: {preview}"
+            )));
+        }
+        let inner = Box::pin(response.bytes_stream().map(|item| {
+            item.map(|bytes| bytes.to_vec())
+                .map_err(|error| error.to_string())
+        }));
+        let state = SseStreamState {
+            inner,
+            decoder: SseDecoder::default(),
+            queue: VecDeque::new(),
+            ended: false,
+        };
+        Ok(Box::pin(futures::stream::unfold(
+            state,
+            |mut state| async move {
+                loop {
+                    if let Some(event) = state.queue.pop_front() {
+                        return Some((event, state));
+                    }
+                    if state.ended {
+                        return None;
+                    }
+                    match state.inner.next().await {
+                        Some(Ok(bytes)) => {
+                            state.queue.extend(state.decoder.push_bytes(&bytes));
+                        }
+                        Some(Err(message)) => {
+                            state.queue.push_back(StreamEvent::Error { message });
+                            state.ended = true;
+                        }
+                        None => {
+                            state.queue.extend(state.decoder.finish());
+                            state.ended = true;
+                        }
+                    }
+                }
+            },
+        )))
     }
 
     async fn health_check(&self) -> AiResult<()> {
@@ -516,5 +779,113 @@ mod tests {
         });
         let request = GenerateRequest::new(vec![message]);
         assert!(provider.build_body(&request).is_err());
+    }
+
+    #[test]
+    fn stream_is_rejected_when_disabled() {
+        let config = OpenAiConfig {
+            streaming: false,
+            ..OpenAiConfig::default()
+        };
+        let provider = provider(config);
+        assert!(!provider.capabilities().streaming);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let result = runtime
+            .block_on(provider.stream(GenerateRequest::new(vec![ChatMessage::user("Bonjour")])));
+        assert!(matches!(result, Err(AiError::Unsupported(_))));
+    }
+
+    fn decode(chunks: &[&str]) -> Vec<StreamEvent> {
+        let mut decoder = SseDecoder::default();
+        let mut events = Vec::new();
+        for chunk in chunks {
+            events.extend(decoder.push_bytes(chunk.as_bytes()));
+        }
+        events.extend(decoder.finish());
+        events
+    }
+
+    #[test]
+    fn sse_decodes_text_deltas_and_usage() {
+        let events = decode(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Bonjour\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" monde\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::TextDelta {
+                    text: "Bonjour".to_owned()
+                },
+                StreamEvent::TextDelta {
+                    text: " monde".to_owned()
+                },
+                StreamEvent::Completed {
+                    response: GenerateResponse {
+                        message: ChatMessage {
+                            role: Role::Assistant,
+                            content: "Bonjour monde".to_owned(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            attachments: Vec::new(),
+                        },
+                        usage: Usage {
+                            input_tokens: 5,
+                            output_tokens: 2,
+                        },
+                        finish_reason: FinishReason::Stop,
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sse_handles_chunk_boundaries_and_split_lines() {
+        // A single SSE event split across arbitrary byte boundaries.
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"héllo\"}}]}\n\nda";
+        let events = decode(&[&payload[..20], &payload[20..], "ta: [DONE]\n\n"]);
+        assert!(matches!(events[0], StreamEvent::TextDelta { .. }));
+        assert!(matches!(events.last(), Some(StreamEvent::Completed { .. })));
+    }
+
+    #[test]
+    fn sse_reassembles_fragmented_tool_calls() {
+        let events = decode(&[
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"person.search\",\"arguments\":\"{\\\"que\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ry\\\":\\\"Martin\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        let Some(StreamEvent::Completed { response }) = events.last() else {
+            panic!("expected a Completed event, got {events:?}");
+        };
+        assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(response.message.tool_calls.len(), 1);
+        let call = &response.message.tool_calls[0];
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.name, "person.search");
+        assert_eq!(call.arguments["query"], "Martin");
+    }
+
+    #[test]
+    fn sse_reports_invalid_arguments_without_panicking() {
+        let events = decode(&[
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"x\",\"arguments\":\"{bad\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Error { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Completed { .. }))
+        );
     }
 }

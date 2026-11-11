@@ -8,6 +8,7 @@ description = "OpenAI-compatible HTTP model provider (Ollama, llama-server, APIs
 
 [dependencies]
 async-trait.workspace = true
+futures.workspace = true
 genea-ai-api = { path = "../genea-ai-api" }
 reqwest.workspace = true
 serde.workspace = true
