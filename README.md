@@ -241,11 +241,15 @@ base en une seule transaction atomique, avec une entrée d'audit
 `import:gedcom` par entité. Le sous-ensemble pris en charge :
 
 - `INDI` : noms (`NAME`, `GIVN`/`SURN`), `SEX`, événements `BIRT`, `DEAT`,
-  `BAPM`, `CHR`, `BURI`, `OCCU`, `RESI`, `NATU`, `EMIG`, `IMMI` ;
-- `FAM` : `HUSB`/`WIFE` (relation conjugale), `CHIL` (filiations), événements
-  `MARR` et `DIV` ;
+  `BAPM`, `CHR`, `BURI`, `OCCU`, `RESI`, `NATU`, `EMIG`, `IMMI` et `EVEN`
+  typés (`TYPE`) ;
+- `FAM` : `HUSB`/`WIFE` (relation conjugale), `CHIL` (filiations et
+  qualificatif `PEDI` : biologique, adoptif, famille d'accueil, beau-parent,
+  tuteur), événements `MARR` et `DIV` ;
 - `SOUR` : notices sources et citations `SOUR` transformées en assertions de
-  provenance ;
+  provenance, pointeurs `REPO` résolus vers le nom du dépôt ;
+- `NOTE` : notes en place et pointeurs `@N1@` résolus vers les enregistrements
+  de niveau 0 ;
 - dates `ABT`/`BEF`/`AFT`/`BET…AND`/`FROM…TO`, mois français et anglais,
   lignes de continuation et `CONT`/`CONC`.
 
@@ -259,10 +263,9 @@ genea import gedcom export.ged --dry-run
 genea import gedcom export.ged --skip-existing
 ```
 
-Ce n'est pas une implémentation complète de la norme : `OBJE`, `NOTE`
-(texte conservé en description), `SUBM`, `REPO` détaillés, événements `EVEN`
-typés et la plupart des qualificatifs d'incertitude sont ignorés avec un
-avertissement. L'export GEDCOM est fourni symétriquement :
+Ce n'est pas une implémentation complète de la norme : `OBJE`, `SUBM`, les
+médias incorporés et la plupart des qualificatifs d'incertitude sont ignorés
+avec un avertissement. L'export GEDCOM est fourni symétriquement :
 
 ```powershell
 genea export gedcom export.ged

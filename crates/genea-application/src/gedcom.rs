@@ -2,12 +2,15 @@
 //!
 //! Scope: `INDI`, `FAM` and `SOUR` records; `NAME`/`SEX`; the events `BIRT`,
 //! `DEAT`, `BAPM`, `CHR`, `BURI`, `OCCU`, `RESI`, `NATU`, `EMIG`, `IMMI`,
-//! `MARR` and `DIV` with `DATE` and `PLAC`; `FAM` `HUSB`/`WIFE`/`CHIL` links;
-//! `SOUR` citations turned into provenance assertions.
+//! `MARR` and `DIV` with `DATE` and `PLAC`, plus typed `EVEN` events; `FAM`
+//! `HUSB`/`WIFE`/`CHIL` links with the `PEDI` filiation qualifier; `SOUR`
+//! citations turned into provenance assertions, with `REPO` pointers resolved
+//! to repository names and `NOTE` pointers resolved to level-0 `NOTE`
+//! records.
 //!
 //! Everything else is reported as a warning, never silently dropped. This is
-//! deliberately not a complete GEDCOM implementation: `OBJE`, `NOTE` payloads,
-//! `SUBM`, repositories and most pedigree qualifiers are ignored.
+//! deliberately not a complete GEDCOM implementation: `OBJE` media, `SUBM`,
+//! embedded multimedia and most pedigree-conclusion qualifiers are ignored.
 //!
 //! Imported identifiers are deterministic (`gedcom-<xref>` for records,
 //! `gedcom-e<n>`/`gedcom-r<n>`/`gedcom-a<n>` for derived entities) so a reimport
@@ -443,12 +446,30 @@ impl Context<'_> {
     }
 
     fn description_of(&self, node: usize) -> Option<String> {
-        let notes = child_values(self.nodes, node, "NOTE");
+        let notes = self.note_values_of(node);
         if notes.is_empty() {
             None
         } else {
             Some(notes.join("\n"))
         }
+    }
+
+    /// `NOTE` values of a node, resolving `@N@` pointers to level-0 `NOTE`
+    /// records instead of importing the pointer text verbatim.
+    fn note_values_of(&self, node: usize) -> Vec<String> {
+        children(self.nodes, node, "NOTE")
+            .into_iter()
+            .map(|note_node| {
+                let raw = self.nodes[note_node].value.trim().to_owned();
+                if let Some(note_xref) = pointer(&raw) {
+                    if let Some(&target) = self.by_xref.get(&note_xref) {
+                        return self.nodes[target].value.trim().to_owned();
+                    }
+                }
+                raw
+            })
+            .filter(|value| !value.is_empty())
+            .collect()
     }
 
     /// `SOUR` pointers directly under `node`.
@@ -507,6 +528,7 @@ impl Context<'_> {
         node: usize,
         kind: EventKind,
         participants: Vec<EventParticipant>,
+        description_override: Option<String>,
     ) {
         let tag = self.nodes[node].tag.clone();
         let date = if let Some(text) = self.date_text_of(node) {
@@ -520,7 +542,11 @@ impl Context<'_> {
             None
         };
         let place = self.place_of(node);
-        let description = self.description_of(node);
+        let description = match (description_override, self.description_of(node)) {
+            (Some(extra), Some(notes)) => Some(format!("{extra}\n{notes}")),
+            (Some(extra), None) => Some(extra),
+            (None, notes) => notes,
+        };
         let id = EventId::from_trusted({
             self.next_event += 1;
             format!("gedcom-e{}", self.next_event)
@@ -541,6 +567,19 @@ impl Context<'_> {
             self.citation(SubjectRef::Event(event_id.clone()), &xref);
         }
         self.events.push(event);
+    }
+}
+
+/// Maps a `PEDI` qualifier to the filiation nature, defaulting to unknown.
+fn parent_child_kind(pedi: &str) -> ParentChildKind {
+    match pedi.trim().to_ascii_uppercase().as_str() {
+        "BIRTH" | "BIOLOGICAL" => ParentChildKind::Biological,
+        "ADOPTED" => ParentChildKind::Adoptive,
+        "FOSTER" => ParentChildKind::Foster,
+        "STEP" => ParentChildKind::Step,
+        "GUARDIAN" => ParentChildKind::Guardian,
+        "" | "UNKNOWN" => ParentChildKind::Unknown,
+        other => ParentChildKind::Other(other.to_ascii_lowercase()),
     }
 }
 
@@ -627,7 +666,7 @@ fn extract_person(ctx: &mut Context<'_>, node: usize) {
         }
     });
     let notes = {
-        let notes = child_values(ctx.nodes, node, "NOTE");
+        let notes = ctx.note_values_of(node);
         if notes.is_empty() {
             None
         } else {
@@ -655,14 +694,28 @@ fn extract_person(ctx: &mut Context<'_>, node: usize) {
         .children
         .iter()
         .copied()
-        .filter(|&child| indi_event_kind(&ctx.nodes[child].tag).is_some())
+        .filter(|&child| {
+            indi_event_kind(&ctx.nodes[child].tag).is_some() || ctx.nodes[child].tag == "EVEN"
+        })
         .collect();
     for event_node in event_nodes {
         let tag = ctx.nodes[event_node].tag.clone();
-        let kind = indi_event_kind(&tag).unwrap_or(EventKind::Birth);
+        let (kind, description_override) = if tag == "EVEN" {
+            // Typed generic events: the EVEN value describes the event and
+            // the TYPE qualifier names its kind, mirroring the exporter.
+            let label = first_child_value(ctx.nodes, event_node, "TYPE")
+                .unwrap_or_else(|| "even".to_owned());
+            let description = ctx.nodes[event_node].value.trim().to_owned();
+            (
+                EventKind::Custom(label),
+                (!description.is_empty()).then_some(description),
+            )
+        } else {
+            (indi_event_kind(&tag).unwrap_or(EventKind::Birth), None)
+        };
         let participant =
             EventParticipant::new(Context::person_id(&xref), ParticipantRole::Subject);
-        ctx.event_from_node(event_node, kind, vec![participant]);
+        ctx.event_from_node(event_node, kind, vec![participant], description_override);
     }
 }
 
@@ -681,8 +734,22 @@ fn extract_source(ctx: &mut Context<'_>, node: usize) {
             return;
         }
     };
-    source.repository = first_child_value(ctx.nodes, node, "REPO");
-    let notes = child_values(ctx.nodes, node, "NOTE");
+    source.repository = first_child_value(ctx.nodes, node, "REPO").map(|repository| {
+        // A `REPO` value may point to a level-0 repository record; resolve
+        // its NAME instead of importing the pointer text.
+        match pointer(&repository).and_then(|xref| ctx.by_xref.get(&xref).copied()) {
+            Some(target) => {
+                let name = first_child_value(ctx.nodes, target, "NAME").unwrap_or_default();
+                if name.trim().is_empty() {
+                    ctx.nodes[target].value.trim().to_owned()
+                } else {
+                    name
+                }
+            }
+            None => repository,
+        }
+    });
+    let notes = ctx.note_values_of(node);
     source.description = if notes.is_empty() {
         None
     } else {
@@ -711,7 +778,7 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
         .clone()
         .unwrap_or_else(|| format!("f{node}"));
     let mut spouse_xrefs: Vec<String> = Vec::new();
-    let mut child_xrefs: Vec<String> = Vec::new();
+    let mut child_xrefs: Vec<(String, ParentChildKind)> = Vec::new();
     let mut event_nodes: Vec<usize> = Vec::new();
     let mut fam_source_xrefs: Vec<String> = Vec::new();
 
@@ -725,7 +792,9 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
             }
             "CHIL" => {
                 if let Some(pointer_xref) = pointer(&ctx.nodes[child].value) {
-                    child_xrefs.push(pointer_xref);
+                    let pedi = first_child_value(ctx.nodes, child, "PEDI")
+                        .map_or(ParentChildKind::Unknown, |value| parent_child_kind(&value));
+                    child_xrefs.push((pointer_xref, pedi));
                 }
             }
             "MARR" | "DIV" => event_nodes.push(child),
@@ -747,12 +816,17 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
             None => ctx.warn(format!("@{member_xref}@ introuvable (famille @{xref}@)")),
         }
     }
-    let mut child_ids: Vec<PersonId> = Vec::new();
+    let mut child_ids: Vec<(PersonId, ParentChildKind)> = Vec::new();
     for member_xref in &child_xrefs {
-        match resolve_person(ctx, member_xref) {
-            Some(id) if !child_ids.contains(&id) => child_ids.push(id),
+        match resolve_person(ctx, &member_xref.0) {
+            Some(id) if !child_ids.iter().any(|(known, _)| *known == id) => {
+                child_ids.push((id, member_xref.1.clone()));
+            }
             Some(_) => {}
-            None => ctx.warn(format!("@{member_xref}@ introuvable (famille @{xref}@)")),
+            None => ctx.warn(format!(
+                "@{}@ introuvable (famille @{xref}@)",
+                member_xref.0
+            )),
         }
     }
 
@@ -806,10 +880,10 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
     }
 
     // Parent/child relationships: every recorded spouse is a parent of every
-    // recorded child. The nature is left unknown: GEDCOM does not say whether
-    // the link is biological, adoptive or other.
+    // recorded child, with the nature given by the child's `PEDI` qualifier
+    // when present (biological, adoptive, foster, step, guardian).
     for parent in &spouse_ids {
-        for child in &child_ids {
+        for (child, child_kind) in &child_ids {
             let key = (
                 parent.as_str().to_owned(),
                 child.as_str().to_owned(),
@@ -819,7 +893,7 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
                 continue;
             }
             let kind = RelationshipKind::ParentChild {
-                kind: ParentChildKind::Unknown,
+                kind: child_kind.clone(),
             };
             let id = RelationshipId::from_trusted({
                 ctx.next_relationship += 1;
@@ -857,7 +931,7 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
             ctx.warn(format!("{tag} @{xref}@ ignoré : aucun conjoint résolu"));
             continue;
         }
-        ctx.event_from_node(event_node, kind, participants);
+        ctx.event_from_node(event_node, kind, participants, None);
     }
 
     // Family-level source citations attach to every relationship derived
@@ -923,7 +997,7 @@ pub fn parse(
             "SOUR" => extract_source(&mut ctx, root),
             "INDI" => extract_person(&mut ctx, root),
             "FAM" => extract_family(&mut ctx, root),
-            "HEAD" | "TRLR" | "SUBM" | "REPO" => {}
+            "HEAD" | "TRLR" | "SUBM" | "REPO" | "NOTE" => {}
             other => ctx.warn(format!("enregistrement « {other} » ignoré")),
         }
     }
@@ -1087,6 +1161,62 @@ mod tests {
             parse("1 NAME No Level Zero\n", now(), "x"),
             Err(GedcomError::Empty)
         ));
+    }
+
+    #[test]
+    fn pedi_even_notes_and_repositories_are_imported() {
+        let text = "0 HEAD\n\
+0 @N1@ NOTE Relevé écrit en marge.\n\
+0 @R1@ REPO\n\
+1 NAME Archives départementales d'Oise\n\
+0 @S1@ SOUR\n1 TITL Registre paroissial\n1 REPO @R1@\n\
+0 @I1@ INDI\n\
+1 NAME John /Doe/\n\
+1 NOTE @N1@\n\
+1 EVEN Service militaire sous les drapeaux\n\
+2 TYPE military_service\n2 DATE 1914\n\
+0 @I2@ INDI\n\
+1 NAME Jane /Doe/\n\
+0 @F1@ FAM\n\
+1 HUSB @I1@\n1 WIFE @I2@\n\
+1 CHIL @I3@\n2 PEDI adopted\n\
+0 @I3@ INDI\n\
+1 NAME Adopted /Doe/\n\
+0 TRLR\n";
+        let parsed = parse(text, now(), "subset.ged").expect("parse");
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+
+        let john = &parsed.people[0];
+        assert_eq!(john.notes.as_deref(), Some("Relevé écrit en marge."));
+
+        assert_eq!(parsed.sources.len(), 1);
+        assert_eq!(
+            parsed.sources[0].repository.as_deref(),
+            Some("Archives départementales d'Oise")
+        );
+
+        let military = parsed
+            .events
+            .iter()
+            .find(|event| matches!(&event.kind, EventKind::Custom(label) if label == "military_service"))
+            .expect("typed EVEN");
+        assert_eq!(military.date.as_ref().expect("date").from.year, 1914);
+        assert!(
+            military
+                .description
+                .as_deref()
+                .is_some_and(|description| description.contains("sous les drapeaux"))
+        );
+
+        let filiation = parsed
+            .relationships
+            .iter()
+            .find(|relationship| matches!(relationship.kind, RelationshipKind::ParentChild { .. }))
+            .expect("filiation");
+        match &filiation.kind {
+            RelationshipKind::ParentChild { kind } => assert_eq!(kind, &ParentChildKind::Adoptive),
+            other => panic!("expected a filiation, got {other:?}"),
+        }
     }
 
     #[test]
