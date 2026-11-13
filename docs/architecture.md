@@ -100,6 +100,22 @@ Les outils de lecture (`person.search`, `person.get`, `tree.render`,
 `timeline.render`) s'exécutent immédiatement. Les outils d'écriture ne
 produisent jamais de mutation directe.
 
+### Conversation et streaming
+
+```text
+Orchestrator::chat_streaming
+   -> ModelProvider (capacité streaming ?)
+      -> stream : TextDelta / ToolCall / Completed
+         -> deltas relayés à l'appelant
+         -> appels d'outils exécutés comme en mode complet
+   -> génération complète (generate) si le streaming est désactivé
+```
+
+L'orchestrateur choisit `ModelProvider::stream` quand la capacité `streaming`
+est déclarée, et retombe sur `generate` sinon. Les appels d'outils fragmentés
+sont réassemblés avant exécution. La CLI affiche les deltas progressivement ;
+la TUI et l'interface web affichent la réponse finale une fois le tour terminé.
+
 ## Workspace
 
 | Crate | Contenu |
@@ -185,6 +201,21 @@ Les métadonnées (`Media`) vivent dans SQLite et référencent l'objet par
 `storage_key` et `content_hash`. Les liens média → personne, événement, source
 ou assertion sont des lignes de `media_links`.
 
+## Import et export GEDCOM
+
+L'import GEDCOM 5.x est un adaptateur d'entrée de la CLI. Il analyse le fichier
+hors de la base, construit un `WriteBatch` et l'écrit en une seule transaction
+atomique, avec une entrée d'audit `import:gedcom` par entité. Les identifiants
+sont déterministes (`gedcom-<xref>`, puis `gedcom-e<n>`, `gedcom-r<n>` et
+`gedcom-a<n>`), `--dry-run` affiche l'analyse sans écrire et
+`--skip-existing` ignore les enregistrements déjà présents.
+
+L'export produit du GEDCOM 5.5.1 pour le même sous-ensemble : noms, sexe,
+notes, événements, filiations, unions, sources et citations. Les éléments sans
+équivalent (relations de fratrie, médias, genres de noms, statuts d'assertion)
+sont signalés par des avertissements. Le sous-ensemble exact et les limites
+sont documentés dans le [`README`](../README.md#import-gedcom).
+
 ## Interface web
 
 `genea-web` embarque les assets HTML/CSS/JS dans le binaire. Le serveur :
@@ -193,14 +224,24 @@ ou assertion sont des lignes de `media_links`.
 - vérifie l'en-tête `Host` et, s'il est présent, l'en-tête `Origin` ;
 - ajoute CSP, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
   `Referrer-Policy: no-referrer` et `Cache-Control: no-store` ;
-- n'expose que des routes de lecture ;
+- expose des routes de lecture et trois routes d'écriture médiées par le
+  circuit de propositions ; aucune route n'applique une mutation directement ;
+- exige l'en-tête `X-Genea-Write` sur les routes mutantes, avec un jeton
+  aléatoire par instance servi par `GET /api/write-token` et comparé en temps
+  constant ;
 - diffuse les changements via `/api/events` (WebSocket) à partir du `UiBus`
   applicatif.
 
-Routes principales : `/`, `/app.js`, `/app.css`, `/api/health`, `/api/stats`,
+Routes de lecture : `/`, `/app.js`, `/app.css`, `/api/health`, `/api/stats`,
 `/api/people`, `/api/people/{id}`, `/api/people/{id}/tree`, `/api/timeline`,
 `/api/sources`, `/api/proposals`, `/api/search`, `/api/audit`,
 `/api/media/{id}`, `/api/events`.
+
+Routes d'écriture : `POST /api/proposals` (création d'une proposition, acteur
+`web:browser`), `POST /api/proposals/{id}/accept` et
+`POST /api/proposals/{id}/reject` (décision humaine, acteur `user`). Le détail
+du modèle de menace et du jeton est dans [`security.md`](security.md) et
+l'[ADR 0007](adr/0007-web-proposals-write-token.md).
 
 ## Frontière d'extension
 
@@ -226,7 +267,8 @@ Détails : [`extension-protocol.md`](extension-protocol.md).
   uniquement sous forme de propositions.
 - [ADR 0005](adr/0005-extension-trust-stdio.md) : confiance explicite et
   JSON-RPC stdio.
-- [ADR 0006](adr/0006-read-only-loopback-web.md) : interface web locale en
-  lecture seule.
+- [ADR 0006](adr/0006-read-only-loopback-web.md) : interface web locale
+  protégée, sans mutation directe ; complété par l'ADR 0007 pour les
+  propositions et décisions.
 - [ADR 0007](adr/0007-web-proposals-write-token.md) : propositions et
   décisions depuis le navigateur, avec jeton d'écriture local.

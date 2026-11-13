@@ -243,9 +243,10 @@ Le domaine, le stockage et l'orchestrateur ne changent pas.
 
 ## Limites actuelles
 
-- L'adaptateur compatible OpenAI implémente le streaming SSE ; l'orchestrateur
-  utilise encore `generate` (réponse complète) et ne consomme pas encore le
-  flux incrémental côté interface.
+- L'adaptateur compatible OpenAI implémente le streaming SSE et
+  l'orchestrateur le consomme lorsque `streaming` est déclaré. La CLI affiche
+  les deltas progressivement ; la TUI et l'interface web n'affichent encore
+  que la réponse finale du tour.
 - Aucun moteur GGUF n'est intégré ; un serveur externe est requis.
 - `vision` transmet les images en `data:` URL si le serveur l'accepte ; aucune
   interface du MVP ne joint d'image à une conversation.

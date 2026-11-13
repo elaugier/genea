@@ -1,7 +1,13 @@
 # ADR 0006 — Interface web locale en lecture seule
 
-- Statut : accepté
+- Statut : accepté, complété par l'[ADR 0007](0007-web-proposals-write-token.md)
+  pour les propositions et décisions
 - Date : 2026-11-11
+
+> Mise à jour (2026-11-13) : l'ADR 0007 autorise la création et la décision de
+> propositions depuis le navigateur, avec jeton local. Les mutations directes
+> restent interdites ; le reste des décisions de cet ADR (loopback, `Host`,
+> `Origin`, CSP, absence de session) reste en vigueur.
 
 ## Contexte
 

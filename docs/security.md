@@ -17,7 +17,8 @@ utilisateurs du même compte système. Il cherche à empêcher :
 2. l'envoi silencieux de données à un service distant ;
 3. l'exécution automatique d'une extension non approuvée ;
 4. l'écriture par l'IA sans confirmation humaine ;
-5. la fuite de secrets dans les fichiers de configuration ou les journaux.
+5. une écriture déclenchée par un site tiers ou sans confirmation explicite ;
+6. la fuite de secrets dans les fichiers de configuration ou les journaux.
 
 ## Données au repos
 
@@ -87,24 +88,42 @@ Les assets sont embarqués dans le binaire et servis depuis la même origine.
 Aucun script ou style distant n'est autorisé. L'interface ne peut pas être
 intégrée dans une iframe et ne met pas en cache les réponses sensibles.
 
-### Lecture seule
+### Écritures médiées par propositions
 
-Les routes HTTP sont exclusivement des lectures :
+Les routes de lecture ne modifient rien. Depuis l'[ADR 0007](adr/0007-web-proposals-write-token.md),
+trois routes mutantes existent :
 
 ```text
-/api/health  /api/stats  /api/people  /api/people/{id}
-/api/people/{id}/tree  /api/timeline  /api/sources
-/api/proposals  /api/search  /api/audit  /api/media/{id}  /api/events
+POST /api/proposals
+POST /api/proposals/{id}/accept
+POST /api/proposals/{id}/reject
 ```
 
-Les routes de lecture ne créent, ne modifient ou ne suppriment rien. Depuis
-l'[ADR 0007](adr/0007-web-proposals-write-token.md), trois routes mutantes
-existent — créer une proposition, décider une proposition — mais aucune
-n'applique une entité directement : la création n'enregistre qu'une
-proposition, et la décision déclenche le même circuit de confirmation humaine
-que la TUI. Toute requête mutante exige l'en-tête `X-Genea-Write` portant le
-jeton aléatoire par instance du serveur, servi par `/api/write-token` (même
-origine uniquement).
+Aucune n'applique une entité directement. La création enregistre une
+proposition avec l'acteur `web:browser` ; l'acceptation déclenche le même
+circuit applicatif que la TUI (`Application::accept_proposal`), avec
+confirmation humaine explicite, acteur `user` et audit complet. Le rejet ne
+modifie aucune entité.
+
+Toute requête mutante exige l'en-tête `X-Genea-Write` portant un jeton
+aléatoire généré par instance de serveur et servi par `GET /api/write-token`
+(même origine uniquement). La comparaison est en temps constant et le contrôle
+a lieu avant la lecture du corps de la requête. Le jeton n'est pas un secret
+durable : il change à chaque démarrage.
+
+### Jeton d'écriture et CSRF
+
+Le jeton complète les contrôles `Host`/`Origin` :
+
+- un site tiers ne peut pas lire `/api/write-token` à cause de la same-origin
+  policy ;
+- il ne peut pas envoyer une requête cross-origin avec une `Origin` locale
+  valide ;
+- un formulaire HTML inter-site ne peut pas produire l'en-tête personnalisé
+  `X-Genea-Write`.
+
+Le jeton ne protège pas contre un processus local malveillant : celui-ci peut
+lire `/api/write-token` et l'utiliser. Il ne remplace pas une authentification.
 
 ### Absence d'authentification persistante
 
@@ -277,13 +296,16 @@ au compte.
 ## Limites factuelles
 
 - Pas de chiffrement au repos, ni de base chiffrée, ni de coffre de clés.
-- Pas d'authentification HTTP ; tout processus local peut lire l'interface.
+- Pas d'authentification HTTP ; tout processus local peut lire l'interface et
+  le jeton d'écriture. Le jeton n'est pas un contrôle d'accès.
 - Pas de bac à sable pour les extensions approuvées.
 - Pas de signature ni de vérification d'intégrité des manifestes.
 - Pas de limitation de débit ni de verrouillage de compte.
 - Pas de politique de rétention ou d'effacement automatique des conversations.
-- Pas d'import de fichiers non fiables (GEDCOM, médias) dans le MVP ; les
-  protections correspondantes restent à concevoir.
+- L'import GEDCOM est disponible pour un sous-ensemble de la norme et suppose
+  un fichier de confiance ; il n'existe pas de limite de taille ni de défense
+  contre un fichier pathologique. Les médias ne sont pas importés ni téléversés
+  depuis l'interface web.
 - `allow_remote_data` est un consentement global, pas une liste d'hôtes
   autorisés ; changez `base_url` avec la même prudence.
 

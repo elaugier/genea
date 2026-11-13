@@ -234,6 +234,15 @@ data/genea.db        # SQLite en mode WAL, schéma versionné
 data/media/<xx>/<sha256>
 ```
 
+- L'export JSON décrit toutes les entités structurées ; les octets des médias
+  restent dans le magasin local.
+- `genea backup <fichier>` utilise la sauvegarde SQLite pour produire une copie
+  cohérente même pendant une écriture.
+- Chaque écriture est un `WriteBatch` atomique : opérations et entrées d'audit
+  sont validées dans la même transaction.
+- Les mises à jour utilisent un numéro de révision ; une révision attendue
+  obsolète produit un conflit, pas un écrasement silencieux.
+
 ## Import GEDCOM
 
 `genea import gedcom <fichier>` lit un export GEDCOM 5.x et l'écrit dans la
@@ -254,9 +263,10 @@ base en une seule transaction atomique, avec une entrée d'audit
   lignes de continuation et `CONT`/`CONC`.
 
 Les identifiants importés sont déterministes (`gedcom-<xref>` pour les
-enregistrements, `gedcom-e/r/a<n>` pour les entités dérivées). Relancer le
-même fichier échoue proprement ; `--skip-existing` ignore les enregistrements
-déjà présents et `--dry-run` affiche l'analyse sans rien écrire :
+enregistrements, `gedcom-e<n>`/`gedcom-r<n>`/`gedcom-a<n>` pour les entités
+dérivées). Relancer le même fichier échoue proprement ; `--skip-existing`
+ignore les enregistrements déjà présents et `--dry-run` affiche l'analyse sans
+rien écrire :
 
 ```powershell
 genea import gedcom export.ged --dry-run
@@ -280,16 +290,6 @@ relations de fratrie, médias, genres de noms, statuts d'assertion — est
 signalé comme avertissement, jamais silencieusement omis ; les événements sans
 balise dédiée partent en `EVEN` typé.
 
-
-- L'export JSON décrit toutes les entités structurées ; les octets des médias
-  restent dans le magasin local.
-- `genea backup <fichier>` utilise la sauvegarde SQLite pour produire une copie
-  cohérente même pendant une écriture.
-- Chaque écriture est un `WriteBatch` atomique : opérations et entrées d'audit
-  sont validées dans la même transaction.
-- Les mises à jour utilisent un numéro de révision ; une révision attendue
-  obsolète produit un conflit, pas un écrasement silencieux.
-
 ## Qualité
 
 ```powershell
@@ -302,6 +302,10 @@ La politique de lint interdit `unsafe`, active Clippy `all` et `pedantic`, et
 les tests de conformité partagés peuvent être réutilisés par un autre
 fournisseur de stockage. Les tests d'intégration utilisent la vraie base SQLite
 et le vrai magasin de médias, sans mock réseau.
+
+La CI GitHub Actions (`.github/workflows/ci.yml`) exécute `fmt`, `clippy` avec
+`-D warnings` et tous les tests sur Linux et Windows, avec Rust 1.96 et
+`Cargo.lock` verrouillé.
 
 ## Docker
 
@@ -350,7 +354,6 @@ OS hôte. Deux images sont fournies dans `docker/` :
   GEDCOM couvre le même sous-ensemble, mais les relations de fratrie, les
   médias, les genres de noms et les statuts d'assertion n'y ont pas
   d'équivalent et sont signalés comme avertissements.
-- Les médias ne sont pas encore téléversés depuis l'interface web.
 - L'extension d'exemple ne reçoit que les données d'une personne et de ses
   événements ; il n'existe pas encore de registre d'extensions distant.
 - L'interface utilisateur est en français ; la CLI et les documents de

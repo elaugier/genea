@@ -1,6 +1,7 @@
 # ADR 0004 — Écritures de l'IA uniquement sous forme de propositions
 
-- Statut : accepté
+- Statut : accepté, complété par l'[ADR 0007](0007-web-proposals-write-token.md)
+  pour la création et la décision de propositions depuis le navigateur
 - Date : 2026-11-11
 
 ## Contexte
@@ -29,8 +30,9 @@ Séparer les outils de lecture et les outils d'écriture :
 - l'audit de l'acceptation porte l'acteur
   `user-approved:<proposer>:<proposal_id>` ;
 - le rejet ne modifie aucune entité et conserve la trace de la décision ;
-- l'interface web, en lecture seule, ne peut pas accepter une proposition ; la
-  TUI et la CLI le peuvent.
+- l'interface web ne peut pas appliquer de mutation directe ; depuis l'ADR
+  0007, elle peut créer et décider des propositions ; la TUI et la CLI le
+  peuvent aussi.
 
 Une proposition est persistée, donc survit à un redémarrage et reste
 consultable.
