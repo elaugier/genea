@@ -4,7 +4,7 @@
 //! must additionally receive an explicit [`TrustDecision::Approved`] before a
 //! process is spawned.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -221,16 +221,20 @@ fn validate_entrypoint(entrypoint: &str) -> Result<(), ExtensionError> {
             "le point d'entrée contient des caractères de contrôle".to_owned(),
         ));
     }
-    let path = Path::new(entrypoint);
-    if path.is_absolute() {
+    // La validation est volontairement indépendante de l'OS hôte : '/' et '\'
+    // sont tous deux traités comme séparateurs, sinon un manifeste accepté
+    // sous Linux pourrait échapper du répertoire de l'extension sous Windows
+    // (et inversement pour les chemins absolus Windows).
+    let unified = entrypoint.replace('\\', "/");
+    let mut chars = unified.chars();
+    let drive_prefix =
+        matches!(chars.next(), Some(c) if c.is_ascii_alphabetic()) && chars.next() == Some(':');
+    if unified.starts_with('/') || drive_prefix {
         return Err(ExtensionError::InvalidManifest(
             "un manifeste ne peut pas contenir de chemin absolu ; utilisez un chemin relatif ou un nom de commande".to_owned(),
         ));
     }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
+    if unified.split('/').any(|component| component == "..") {
         return Err(ExtensionError::InvalidManifest(
             "le point d'entrée ne peut pas remonter hors du répertoire de l'extension".to_owned(),
         ));
@@ -282,6 +286,11 @@ permissions = ["person:read", "event:read"]
             "entrypoint = \"../evil\"",
         );
         assert!(ExtensionManifest::parse(&text, ".").is_err());
+        let windows_separator = VALID.replace(
+            "entrypoint = \"genea-extension-lifespan\"",
+            "entrypoint = \"..\\\\evil\"",
+        );
+        assert!(ExtensionManifest::parse(&windows_separator, ".").is_err());
         let absolute = VALID.replace(
             "entrypoint = \"genea-extension-lifespan\"",
             "entrypoint = \"C:/Windows/System32/cmd.exe\"",

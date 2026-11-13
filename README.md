@@ -284,6 +284,34 @@ les tests de conformité partagés peuvent être réutilisés par un autre
 fournisseur de stockage. Les tests d'intégration utilisent la vraie base SQLite
 et le vrai magasin de médias, sans mock réseau.
 
+## Docker
+
+Le développement et les releases passent par Docker pour ne dépendre d'aucun
+OS hôte. Deux images sont fournies dans `docker/` :
+
+- `Dockerfile.dev` : toolchain Rust + dépendances système. Monte le dépôt et
+  exécute `fmt`, `clippy` et `test` :
+
+  ```bash
+  docker build -f docker/Dockerfile.dev -t genea-dev .
+  docker run --rm -v "$PWD:/work" -w /work genea-dev cargo test --workspace
+  docker run --rm -v "$PWD:/work" -w /work genea-dev cargo clippy --workspace --all-targets
+  docker run --rm -v "$PWD:/work" -w /work genea-dev cargo fmt --all --check
+  ```
+
+- `Dockerfile.release` : cross-compilation des binaires `genea` (le SDK MSVC
+  Windows est récupéré automatiquement au premier build) :
+
+  ```bash
+  docker buildx build -f docker/Dockerfile.release --target dist-linux-x86_64 \
+      --output type=local,dest=dist/ .
+  ```
+
+  Cibles disponibles : `dist-linux-x86_64`, `dist-linux-aarch64` (binaires
+  musl statiques), `dist-windows-x86_64`, `dist-windows-aarch64` (MSVC). Les
+  artefacts sont nommés `genea-<os>-<arch>[.exe]` et déposés dans `dist/`.
+  macOS est exclu.
+
 ## Limites factuelles du MVP
 
 - L'interface web est **en lecture seule** : pas d'édition dans le navigateur.

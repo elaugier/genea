@@ -1,0 +1,20 @@
+# syntax=docker/dockerfile:1
+# Image de développement : toolchain Rust + dépendances système pour
+# compiler, tester et lint le workspace sans dépendre de l'OS hôte.
+#
+# Usage :
+#   docker build -f docker/Dockerfile.dev -t genea-dev .
+#   docker run --rm -v "$PWD:/work" -w /work genea-dev cargo test --workspace
+FROM rust:1.96-slim-bookworm
+
+# build-essential/pkg-config : compilation du SQLite bundlé (libsqlite3-sys)
+# libssl-dev               : OpenSSL pour reqwest/native-tls sur Linux
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential \
+      pkg-config \
+      libssl-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup component add rustfmt clippy
+
+WORKDIR /work

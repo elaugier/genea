@@ -1,0 +1,131 @@
+# syntax=docker/dockerfile:1
+# Image de release : cross-compilation des binaires `genea` sans dépendre de
+# l'OS hôte ni de la plateforme de build.
+#
+# Cibles produites (montées dans /out) :
+#   dist-linux-x86_64    -> genea-linux-x86_64      (musl, binaire statique)
+#   dist-linux-aarch64   -> genea-linux-aarch64     (musl, binaire statique)
+#   dist-windows-x86_64  -> genea-windows-x86_64.exe (MSVC, via cargo-xwin)
+#   dist-windows-aarch64 -> genea-windows-aarch64.exe (MSVC, via cargo-xwin)
+#
+# Usage (depuis la racine du dépôt) :
+#   docker buildx build -f docker/Dockerfile.release --target dist-linux-x86_64 \
+#       --output type=local,dest=dist/ .
+#
+# macOS est volontairement exclu.
+
+FROM rust:1.96-slim-bookworm AS toolchain
+ARG TARGETARCH
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      pkg-config \
+      libssl-dev \
+      perl \
+      make \
+      ca-certificates \
+      curl \
+      xz-utils \
+      clang \
+      lld \
+      llvm \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup target add \
+      x86_64-unknown-linux-musl \
+      aarch64-unknown-linux-musl \
+      x86_64-pc-windows-msvc \
+      aarch64-pc-windows-msvc
+
+# Zig : linker + libc musl + compilateur C pour les dépendances natives
+# (libsqlite3-sys, OpenSSL vendored). L'archive suit TARGETARCH pour que le
+# même Dockerfile fonctionne sur hôte x86_64 ou arm64.
+RUN set -eux; \
+    case "$TARGETARCH" in \
+      amd64) zarch=x86_64 ;; \
+      arm64) zarch=aarch64 ;; \
+      *) echo "TARGETARCH non supporté : $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://ziglang.org/download/0.17.1/zig-${zarch}-linux-0.17.1.tar.xz" \
+      -o /tmp/zig.tar.xz; \
+    tar -xJf /tmp/zig.tar.xz -C /opt; \
+    ln -s "/opt/zig-${zarch}-linux-0.17.1/zig" /usr/local/bin/zig; \
+    zig version
+
+# cargo-zigbuild : wrapper cargo qui utilise zig cc/zig ar pour les cibles
+# musl et les dépendances C.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install --locked --version 0.24.0 cargo-zigbuild
+
+# Cross-compilation Windows MSVC : télécharge le SDK/CRT Microsoft au premier
+# build (mis en cache dans /root/.cache via le cache mount ci-dessous).
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install --locked --version 0.23.1 cargo-xwin
+
+WORKDIR /src
+COPY . .
+
+# ---------------------------------------------------------------------------
+# Linux x86_64 — musl statique
+# ---------------------------------------------------------------------------
+FROM toolchain AS build-linux-x86_64
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/root/.cache \
+    cargo zigbuild --release --locked -p genea-cli --target x86_64-unknown-linux-musl \
+ && mkdir -p /out \
+ && cp target/x86_64-unknown-linux-musl/release/genea /out/genea-linux-x86_64
+
+# ---------------------------------------------------------------------------
+# Linux aarch64 — musl statique
+# ---------------------------------------------------------------------------
+FROM toolchain AS build-linux-aarch64
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/root/.cache \
+    cargo zigbuild --release --locked -p genea-cli --target aarch64-unknown-linux-musl \
+ && mkdir -p /out \
+ && cp target/aarch64-unknown-linux-musl/release/genea /out/genea-linux-aarch64
+
+# ---------------------------------------------------------------------------
+# Windows x86_64 — MSVC
+# ---------------------------------------------------------------------------
+FROM toolchain AS build-windows-x86_64
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/root/.cache \
+    cargo xwin build --release --locked -p genea-cli --target x86_64-pc-windows-msvc \
+ && mkdir -p /out \
+ && cp target/x86_64-pc-windows-msvc/release/genea.exe /out/genea-windows-x86_64.exe
+
+# ---------------------------------------------------------------------------
+# Windows aarch64 — MSVC
+# ---------------------------------------------------------------------------
+FROM toolchain AS build-windows-aarch64
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/root/.cache \
+    cargo xwin build --release --locked -p genea-cli --target aarch64-pc-windows-msvc \
+ && mkdir -p /out \
+ && cp target/aarch64-pc-windows-msvc/release/genea.exe /out/genea-windows-aarch64.exe
+
+# ---------------------------------------------------------------------------
+# Étapes finales `scratch` : ne contiennent que le binaire, pour permettre
+# `--output type=local,dest=dist/` avec un export propre.
+# ---------------------------------------------------------------------------
+FROM scratch AS dist-linux-x86_64
+COPY --from=build-linux-x86_64 /out/genea-linux-x86_64 /genea-linux-x86_64
+
+FROM scratch AS dist-linux-aarch64
+COPY --from=build-linux-aarch64 /out/genea-linux-aarch64 /genea-linux-aarch64
+
+FROM scratch AS dist-windows-x86_64
+COPY --from=build-windows-x86_64 /out/genea-windows-x86_64.exe /genea-windows-x86_64.exe
+
+FROM scratch AS dist-windows-aarch64
+COPY --from=build-windows-aarch64 /out/genea-windows-aarch64.exe /genea-windows-aarch64.exe

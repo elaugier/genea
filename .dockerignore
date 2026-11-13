@@ -1,0 +1,12 @@
+.git
+target
+data
+models
+*.db
+*.db-shm
+*.db-wal
+.env
+/backups
+export-*.ged
+nul
+genea.toml

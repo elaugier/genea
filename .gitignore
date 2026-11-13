@@ -9,3 +9,5 @@
 /backups
 .DS_Store
 genea.toml
+/dist
+/export-*.ged
