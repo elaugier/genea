@@ -115,9 +115,11 @@ enum Command {
     },
     /// Exporte toutes les données structurées en JSON.
     Export {
-        /// Écrit dans ce fichier au lieu de la sortie standard.
+        /// Écrit dans ce fichier au lieu de la sortie standard (format JSON).
         #[arg(long, short)]
         output: Option<PathBuf>,
+        #[command(subcommand)]
+        command: Option<ExportCommand>,
     },
     /// Importe des données depuis un format externe.
     Import {
@@ -211,6 +213,17 @@ enum SourceCommand {
         reference: Option<String>,
         #[arg(long)]
         url: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExportCommand {
+    /// Exporte les données au format GEDCOM 5.5.1 (personnes, familles,
+    /// sources ; sous-ensemble symétrique de l'import).
+    Gedcom {
+        /// Écrit dans ce fichier au lieu de la sortie standard.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -365,10 +378,10 @@ async fn run(cli: Cli) -> Result<()> {
             let runtime = Runtime::build(&config).await?;
             cmd_proposals(&runtime, command, json_output).await
         }
-        Command::Export { output } => {
+        Command::Export { output, command } => {
             let config = Config::load_optional(cli.config.as_deref())?;
             let runtime = Runtime::build(&config).await?;
-            cmd_export(&runtime, output.as_deref()).await
+            cmd_export(&runtime, output.as_deref(), command).await
         }
         Command::Import { command } => {
             let config = Config::load_optional(cli.config.as_deref())?;
@@ -913,22 +926,47 @@ async fn cmd_proposals(
     }
 }
 
-async fn cmd_export(runtime: &Runtime, output: Option<&Path>) -> Result<()> {
-    let json = runtime.application.export_json().await?;
-    match output {
-        Some(path) => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
+async fn cmd_export(
+    runtime: &Runtime,
+    output: Option<&Path>,
+    command: Option<ExportCommand>,
+) -> Result<()> {
+    match command {
+        Some(ExportCommand::Gedcom { output }) => {
+            let (text, warnings) = runtime.application.export_gedcom().await?;
+            match output {
+                Some(path) => {
+                    write_text_file(&path, &text)?;
+                    println!("Export GEDCOM écrit : {}", path.display());
                 }
+                None => println!("{text}"),
             }
-            std::fs::write(path, &json)
-                .with_context(|| format!("écriture de l'export {}", path.display()))?;
-            println!("Export écrit : {}", path.display());
+            if !warnings.is_empty() {
+                println!("{} avertissements de conversion.", warnings.len());
+            }
+            Ok(())
         }
-        None => println!("{json}"),
+        None => {
+            let json = runtime.application.export_json().await?;
+            match output {
+                Some(path) => {
+                    write_text_file(path, &json)?;
+                    println!("Export écrit : {}", path.display());
+                }
+                None => println!("{json}"),
+            }
+            Ok(())
+        }
     }
-    Ok(())
+}
+
+fn write_text_file(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, contents).with_context(|| format!("écriture de {}", path.display()))
 }
 
 async fn cmd_import(runtime: &Runtime, command: ImportCommand, json_output: bool) -> Result<()> {

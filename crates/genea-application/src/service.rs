@@ -1198,6 +1198,17 @@ impl Application {
         Ok(serde_json::to_string_pretty(&self.export().await?)?)
     }
 
+    /// GEDCOM 5.5.1 rendering of the whole store. Non-fatal conversion issues
+    /// are logged and collected in the returned warnings and traced.
+    pub async fn export_gedcom(&self) -> AppResult<(String, Vec<String>)> {
+        let bundle = self.export().await?;
+        let rendered = crate::gedcom_export::export(&bundle);
+        for warning in &rendered.warnings {
+            tracing::warn!("export GEDCOM : {warning}");
+        }
+        Ok((rendered.text, rendered.warnings))
+    }
+
     async fn collect_people(&self) -> AppResult<Vec<Person>> {
         let mut offset = 0;
         let mut items = Vec::new();

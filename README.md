@@ -78,6 +78,7 @@ anglaises et exerce le pipeline complet (outils, propositions, audit).
 | `genea search <texte>` | recherche multi-entités |
 | `genea proposals list/accept/reject` | examine et décide les propositions |
 | `genea export [-o fichier]` | exporte toutes les données structurées en JSON |
+| `genea export gedcom [-o fichier]` | exporte les données au format GEDCOM 5.5.1 |
 | `genea import gedcom <fichier>` | importe un GEDCOM 5.x (sous-ensemble, voir ci-dessous) |
 | `genea backup <destination>` | sauvegarde cohérente de SQLite |
 | `genea ext list/call` | lit ou exécute une extension approuvée |
@@ -260,7 +261,21 @@ genea import gedcom export.ged --skip-existing
 Ce n'est pas une implémentation complète de la norme : `OBJE`, `NOTE`
 (texte conservé en description), `SUBM`, `REPO` détaillés, événements `EVEN`
 typés et la plupart des qualificatifs d'incertitude sont ignorés avec un
-avertissement. L'export GEDCOM n'est pas encore fourni ; l'export JSON l'est.
+avertissement. L'export GEDCOM est fourni symétriquement :
+
+```powershell
+genea export gedcom export.ged
+```
+
+`genea export gedcom` produit un fichier GEDCOM 5.5.1 (`HEAD`, `INDI`, `FAM`,
+`SOUR`, `TRLR`) couvrant le même sous-ensemble que l'import : noms, sexe,
+notes, événements personnels et familiaux avec dates et lieux, filiations et
+unions, sources et citations. Les identifiants importés (`gedcom.xref`) sont
+réutilisés pour rester stables. Ce qui n'a pas d'équivalent GEDCOM —
+relations de fratrie, médias, genres de noms, statuts d'assertion — est
+signalé comme avertissement, jamais silencieusement omis ; les événements sans
+balise dédiée partent en `EVEN` typé.
+
 
 - L'export JSON décrit toutes les entités structurées ; les octets des médias
   restent dans le magasin local.
@@ -322,8 +337,10 @@ OS hôte. Deux images sont fournies dans `docker/` :
   toujours la réponse complète une fois le tour terminé.
 - Il n'y a pas de moteur GGUF intégré : un modèle local doit être servi par
   `llama-server`, Ollama ou un service compatible.
-- L'import GEDCOM couvre un sous-ensemble (voir « Import GEDCOM ») ; il n'y a
-  pas encore d'export GEDCOM, seul l'export JSON est fourni.
+- L'import GEDCOM couvre un sous-ensemble (voir « Import GEDCOM ») ; l'export
+  GEDCOM couvre le même sous-ensemble, mais les relations de fratrie, les
+  médias, les genres de noms et les statuts d'assertion n'y ont pas
+  d'équivalent et sont signalés comme avertissements.
 - Les médias ne sont pas encore téléversés depuis l'interface web.
 - L'extension d'exemple ne reçoit que les données d'une personne et de ses
   événements ; il n'existe pas encore de registre d'extensions distant.

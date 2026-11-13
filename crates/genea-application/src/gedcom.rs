@@ -294,7 +294,10 @@ fn month_from_token(token: &str) -> Option<u8> {
 /// Parses the GEDCOM date subset: `YYYY`, `DD MON YYYY`, `MON YYYY`,
 /// `ABT/ABOUT/CIRCA`, `BEF/BEFORE`, `AFT/AFTER`, `BET d1 AND d2`,
 /// `FROM d1 TO d2`, with English and French month names.
-fn parse_gedcom_date(text: &str) -> Option<GenealogicalDate> {
+///
+/// `pub(crate)`: the exporter reuses it to decide whether an original date
+/// wording is safe to re-emit verbatim.
+pub(crate) fn parse_gedcom_date(text: &str) -> Option<GenealogicalDate> {
     let cleaned: Vec<String> = text
         .split_whitespace()
         .map(|token| {
