@@ -1196,11 +1196,25 @@ async fn cmd_ai(config: &Config, command: AiCommand, json_output: bool) -> Resul
                     .await?;
                 print_json(&outcome)?;
             } else {
+                use std::io::Write as _;
+                // Progressive rendering: deltas are printed as they arrive,
+                // including with the offline provider. The full reply is
+                // printed afterwards only when nothing was streamed (for
+                // instance on a transport error caught by the orchestrator).
+                let streamed = std::sync::Mutex::new(String::new());
                 let outcome = runtime
                     .orchestrator
-                    .chat(conversation.as_deref(), &message)
+                    .chat_streaming(conversation.as_deref(), &message, &|delta: &str| {
+                        streamed.lock().expect("stdout sink").push_str(delta);
+                        print!("{delta}");
+                        let _ = std::io::stdout().flush();
+                    })
                     .await?;
-                println!("{}", outcome.reply);
+                println!();
+                let streamed = streamed.into_inner().expect("stdout sink");
+                if !outcome.reply.is_empty() && !streamed.ends_with(&outcome.reply) {
+                    println!("{}", outcome.reply);
+                }
                 for proposal in &outcome.proposals {
                     println!(
                         "\nProposition {} [{}] : {}",

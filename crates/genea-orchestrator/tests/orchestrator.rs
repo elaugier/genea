@@ -1,8 +1,13 @@
 //! End-to-end tests of the conversation loop with the deterministic provider.
 //! These tests exercise the real application services, `SQLite` and local media.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
+use genea_ai_api::{
+    AiError, AiResult, EventStream, GenerateRequest, GenerateResponse, ModelCapabilities,
+    ModelProvider,
+};
 use genea_ai_fake::FakeProvider;
 use genea_application::demo::seed_demo;
 use genea_application::{Actor, Application};
@@ -290,4 +295,101 @@ async fn invoke_tool_creates_a_proposal_without_a_model() {
         .expect("invoke");
     assert!(outcome.proposal.is_some());
     assert_eq!(harness.application.stats().await.expect("stats").sources, 0);
+}
+
+#[tokio::test]
+async fn streamed_deltas_reach_the_sink_and_match_the_reply() {
+    let harness = harness().await;
+    seed_demo(&harness.application).await.expect("seed");
+    let deltas: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let outcome = harness
+        .orchestrator
+        .chat_streaming(None, "cherche Aurélie", &|delta: &str| {
+            deltas.lock().expect("deltas").push(delta.to_owned());
+        })
+        .await
+        .expect("chat");
+    let streamed: String = std::mem::take(&mut *deltas.lock().expect("deltas")).concat();
+    assert!(!streamed.is_empty(), "the fake provider streams its answer");
+    assert_eq!(streamed, outcome.reply);
+    assert!(streamed.contains("Aurélie Verdier"));
+    // The tool round still executed normally over the streaming path.
+    assert_eq!(tool_names(&outcome), vec!["person.search"]);
+}
+
+/// A provider that declares no streaming support and fails `stream` loudly,
+/// so a successful turn proves the orchestrator fell back to `generate`.
+struct NoStreamingFake {
+    provider: FakeProvider,
+    capabilities: ModelCapabilities,
+}
+
+#[async_trait]
+impl ModelProvider for NoStreamingFake {
+    fn id(&self) -> &'static str {
+        "fake-no-streaming"
+    }
+
+    fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    async fn generate(&self, request: GenerateRequest) -> AiResult<GenerateResponse> {
+        self.provider.generate(request).await
+    }
+
+    async fn stream(&self, _request: GenerateRequest) -> AiResult<EventStream> {
+        Err(AiError::Unsupported(
+            "this test provider has no streaming".to_owned(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn providers_without_streaming_fall_back_to_generate() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite"));
+    let application = Arc::new(Application::new(
+        store.clone(),
+        Arc::new(
+            LocalMediaStore::open(directory.path().join("media"))
+                .await
+                .expect("media"),
+        ),
+        store.clone(),
+        store.clone(),
+        store,
+    ));
+    application.migrate().await.expect("migrate");
+    seed_demo(&application).await.expect("seed");
+
+    let mut capabilities = FakeProvider::new().capabilities().clone();
+    capabilities.provider_id = "fake-no-streaming".to_owned();
+    capabilities.streaming = false;
+    let orchestrator = Orchestrator::new(
+        application.clone(),
+        Arc::new(NoStreamingFake {
+            provider: FakeProvider::new(),
+            capabilities,
+        }),
+    );
+
+    let outcome = orchestrator
+        .chat(None, "cherche Aurélie")
+        .await
+        .expect("chat must succeed through generate");
+    assert!(outcome.reply.contains("Aurélie Verdier"));
+
+    // A sink still receives the reply, in a single delta once it is ready.
+    let deltas: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let outcome = orchestrator
+        .chat_streaming(None, "cherche Aurélie", &|delta: &str| {
+            deltas.lock().expect("deltas").push(delta.to_owned());
+        })
+        .await
+        .expect("chat with sink");
+    assert_eq!(
+        std::mem::take(&mut *deltas.lock().expect("deltas")).concat(),
+        outcome.reply
+    );
 }

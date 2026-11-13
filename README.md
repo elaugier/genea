@@ -315,9 +315,11 @@ OS hôte. Deux images sont fournies dans `docker/` :
 ## Limites factuelles du MVP
 
 - L'interface web est **en lecture seule** : pas d'édition dans le navigateur.
-- L'adaptateur compatible OpenAI implémente le streaming SSE
-  (`ai.streaming`), mais l'orchestrateur et les interfaces consomment encore
-  la réponse complète via `generate`.
+- L'orchestrateur consomme le streaming des fournisseurs qui le déclarent
+  (`ai.streaming`) : les tours de conversation passent par `stream`, les
+  deltas sont exposés via `Orchestrator::chat_streaming` et `genea ai chat`
+  affiche la réponse progressivement. La TUI et l'interface web affichent
+  toujours la réponse complète une fois le tour terminé.
 - Il n'y a pas de moteur GGUF intégré : un modèle local doit être servi par
   `llama-server`, Ollama ou un service compatible.
 - L'import GEDCOM couvre un sous-ensemble (voir « Import GEDCOM ») ; il n'y a

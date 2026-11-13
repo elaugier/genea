@@ -13,9 +13,10 @@ pub mod tools;
 
 use std::sync::Arc;
 
+use futures::StreamExt;
 use genea_ai_api::{
-    AiResult, ChatMessage, GenerateRequest, ModelCapabilities, ModelProvider, Role, ToolCall,
-    ToolSpec, Usage,
+    AiError, AiResult, ChatMessage, GenerateRequest, GenerateResponse, ModelCapabilities,
+    ModelProvider, Role, StreamEvent, ToolCall, ToolSpec, Usage,
 };
 use genea_application::{Actor, AppResult, Application, ProposedMutation};
 use genea_storage_api::{Message, MessageRole, Proposal};
@@ -100,10 +101,37 @@ impl Orchestrator {
 
     /// Sends a user message. When `conversation_id` is `None`, a conversation
     /// is created with a title derived from the message.
+    ///
+    /// When the provider declares `streaming`, the turn is consumed through
+    /// [`ModelProvider::stream`] instead of [`ModelProvider::generate`]; the
+    /// returned outcome is identical.
     pub async fn chat(
         &self,
         conversation_id: Option<&str>,
         user_text: &str,
+    ) -> Result<ChatOutcome, OrchestratorError> {
+        self.chat_with_sink(conversation_id, user_text, None).await
+    }
+
+    /// Like [`Orchestrator::chat`], additionally forwarding assistant text to
+    /// `on_delta` as soon as it is produced. Interfaces can use this to render
+    /// a reply progressively. With a non-streaming provider the full text is
+    /// delivered as a single delta once the response arrives.
+    pub async fn chat_streaming(
+        &self,
+        conversation_id: Option<&str>,
+        user_text: &str,
+        on_delta: &(dyn Fn(&str) + Send + Sync),
+    ) -> Result<ChatOutcome, OrchestratorError> {
+        self.chat_with_sink(conversation_id, user_text, Some(on_delta))
+            .await
+    }
+
+    async fn chat_with_sink(
+        &self,
+        conversation_id: Option<&str>,
+        user_text: &str,
+        on_delta: Option<&(dyn Fn(&str) + Send + Sync)>,
     ) -> Result<ChatOutcome, OrchestratorError> {
         if user_text.trim().is_empty() {
             return Err(OrchestratorError::EmptyMessage);
@@ -155,7 +183,7 @@ impl Orchestrator {
 
         for _ in 0..MAX_TOOL_ROUNDS {
             let request = GenerateRequest::new(messages.clone()).with_tools(tool_specs.clone());
-            let response = self.provider.generate(request).await?;
+            let response = self.generate_turn(request, on_delta).await?;
             accumulate(&mut usage, response.usage);
 
             if response.message.tool_calls.is_empty() || !self.provider.capabilities().tool_calling
@@ -227,8 +255,7 @@ impl Orchestrator {
             "Limite d'appels d'outils atteinte. Réponds maintenant sans appeler d'outil.",
         ));
         let response = self
-            .provider
-            .generate(GenerateRequest::new(messages))
+            .generate_turn(GenerateRequest::new(messages), on_delta)
             .await?;
         accumulate(&mut usage, response.usage);
         let reply = if response.message.content.trim().is_empty() {
@@ -251,6 +278,57 @@ impl Orchestrator {
             tool_calls: traces,
             usage,
         })
+    }
+
+    /// Produces one model turn, preferring [`ModelProvider::stream`] when the
+    /// provider declares streaming support. Text deltas are forwarded to
+    /// `on_delta`; the terminal `Completed` event provides the same
+    /// [`GenerateResponse`] as a non-streaming call, so tool-call handling is
+    /// shared by both transports. Discrete `ToolCall` events are merged in
+    /// only when the completed response carries none, avoiding duplicates
+    /// with providers that already assemble calls in `Completed`.
+    async fn generate_turn(
+        &self,
+        request: GenerateRequest,
+        on_delta: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> AiResult<GenerateResponse> {
+        if !self.provider.capabilities().streaming {
+            let response = self.provider.generate(request).await?;
+            if let Some(sink) = on_delta {
+                if !response.message.content.is_empty() {
+                    sink(&response.message.content);
+                }
+            }
+            return Ok(response);
+        }
+        let mut stream = self.provider.stream(request).await?;
+        let mut error = None;
+        let mut buffered_calls = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event {
+                StreamEvent::TextDelta { text } => {
+                    if let Some(sink) = on_delta {
+                        sink(&text);
+                    }
+                }
+                StreamEvent::ToolCall { call } => buffered_calls.push(call),
+                StreamEvent::Completed { mut response } => {
+                    if response.message.tool_calls.is_empty() && !buffered_calls.is_empty() {
+                        response.message.tool_calls = buffered_calls;
+                    }
+                    return Ok(response);
+                }
+                StreamEvent::Error { message } => {
+                    error.get_or_insert(message);
+                }
+            }
+        }
+        match error {
+            Some(message) => Err(AiError::Provider(message)),
+            None => Err(AiError::Provider(
+                "model stream ended without a completed response".to_owned(),
+            )),
+        }
     }
 
     async fn execute_call(

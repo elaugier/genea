@@ -136,9 +136,11 @@ streaming = true
 - `streaming` utilise les server-sent events (`stream: true` et
   `stream_options.include_usage`). Les deltas de texte sont relayés en
   `StreamEvent::TextDelta`, les appels d'outils fragmentés sont réassemblés,
-  puis un événement `Completed` porte la réponse finale. Mettre
-  `streaming = false` pour les points de terminaison qui refusent le paramètre
-  `stream`.
+  puis un événement `Completed` porte la réponse finale. L'orchestrateur
+  consomme ce flux quand la capacité `streaming` est déclarée
+  (`Orchestrator::chat_streaming` expose les deltas aux interfaces) et
+  retombe sur `generate` sinon. Mettre `streaming = false` pour les points de
+  terminaison qui refusent le paramètre `stream`.
 
 ### `llama-server`
 

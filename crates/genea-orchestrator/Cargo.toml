@@ -9,6 +9,7 @@ description = "Conversation orchestration and typed tool registry for genea"
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+futures.workspace = true
 genea-ai-api = { path = "../genea-ai-api" }
 genea-application = { path = "../genea-application" }
 genea-domain = { path = "../genea-domain" }
