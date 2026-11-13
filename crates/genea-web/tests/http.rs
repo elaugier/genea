@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use genea_application::Application;
@@ -200,4 +201,184 @@ async fn serving_on_a_public_address_is_refused_before_binding() {
     .await
     .expect_err("public bind must fail");
     assert!(matches!(error, genea_web::WebError::NonLoopback(_)));
+}
+
+// ------------------------------------------------------------------ writes
+
+fn post(uri: &str, token: Option<&str>, body: &serde_json::Value) -> Request<Body> {
+    let builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:7777")
+        .header(header::CONTENT_TYPE, "application/json");
+    let builder = match token {
+        Some(token) => builder.header("x-genea-write", token),
+        None => builder,
+    };
+    builder.body(Body::from(body.to_string())).expect("request")
+}
+
+async fn oneshot_json(
+    application: &Router,
+    request: Request<Body>,
+) -> (StatusCode, serde_json::Value) {
+    let response = application
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes");
+    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
+fn person_mutation(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "mutation": {
+            "type": "create_person",
+            "command": {
+                "names": [{"value": name, "kind": "birth", "is_primary": true}],
+                "sex": "female",
+                "notes": "proposée depuis le navigateur"
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn web_proposals_require_a_token_and_apply_only_on_accept() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+
+    let (status, token_value) = oneshot_json(&app, get("/api/write-token")).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = token_value["token"].as_str().expect("token").to_owned();
+    assert!(!token.is_empty());
+
+    let before = harness.application.stats().await.expect("stats").people;
+
+    // A missing or wrong token never records a proposal.
+    let (status, _) = oneshot_json(
+        &app,
+        post("/api/proposals", None, &person_mutation("Jules Web")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            "/api/proposals",
+            Some("00000000000000000000000000000000"),
+            &person_mutation("Jules Web"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        harness.application.stats().await.expect("stats").people,
+        before
+    );
+
+    // With the token: a pending proposal attributed to the web session.
+    let (status, view) = oneshot_json(
+        &app,
+        post(
+            "/api/proposals",
+            Some(&token),
+            &person_mutation("Jules Web"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let id = view["proposal"]["id"].as_str().expect("id").to_owned();
+    assert_eq!(view["proposal"]["status"], "pending");
+    assert_eq!(view["proposal"]["actor"], "web:browser");
+    assert_eq!(
+        harness.application.stats().await.expect("stats").people,
+        before
+    );
+
+    // Acceptance also needs the token, then applies the mutation once.
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            None,
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, view) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["proposal"]["status"], "accepted");
+    assert_eq!(
+        harness.application.stats().await.expect("stats").people,
+        before + 1
+    );
+
+    // Already decided: a second decision is a conflict.
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The audit trail keeps both origins.
+    let (_, audit) = oneshot_json(&app, get("/api/audit?limit=200")).await;
+    let audit = audit.to_string();
+    assert!(audit.contains("web:browser"));
+}
+
+#[tokio::test]
+async fn rejected_web_proposals_write_nothing() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let (_, token_value) = oneshot_json(&app, get("/api/write-token")).await;
+    let token = token_value["token"].as_str().expect("token").to_owned();
+
+    let before = harness.application.stats().await.expect("stats").people;
+    let (status, view) = oneshot_json(
+        &app,
+        post(
+            "/api/proposals",
+            Some(&token),
+            &person_mutation("Camille Rejet"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = view["proposal"]["id"].as_str().expect("id").to_owned();
+
+    let (status, view) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/reject"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["proposal"]["status"], "rejected");
+    assert_eq!(
+        harness.application.stats().await.expect("stats").people,
+        before
+    );
 }

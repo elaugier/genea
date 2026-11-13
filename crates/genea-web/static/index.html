@@ -31,8 +31,8 @@
       <button class="nav-item" data-view="proposals" type="button">Propositions <span id="proposal-count" class="badge" hidden></span></button>
       <button class="nav-item" data-view="audit" type="button">Journal d’audit</button>
       <div class="sidebar-note">
-        <p>Cette interface est en <strong>lecture seule</strong>.</p>
-        <p>Les écritures passent par le terminal, la CLI ou une proposition confirmée.</p>
+        <p>Les écritures passent <strong>toujours</strong> par une proposition.</p>
+        <p>Proposez ici ou dans le terminal, confirmez d'un clic.</p>
       </div>
     </nav>
 
@@ -72,8 +72,33 @@
       <section id="view-proposals" class="view" aria-labelledby="proposals-title" hidden>
         <div class="view-head">
           <h2 id="proposals-title">Propositions</h2>
-          <p class="muted">Toute écriture proposée par l’assistant exige une confirmation humaine.</p>
+          <p class="muted">Toute écriture exige une confirmation humaine : proposez ici, puis décidez.</p>
         </div>
+        <form id="proposal-form" class="proposal-form" autocomplete="off">
+          <article class="card">
+            <h3>Proposer une personne</h3>
+            <div class="proposal-fields">
+              <label>
+                <span>Nom</span>
+                <input id="proposal-name" type="text" placeholder="Jeanne Dupont" required>
+              </label>
+              <label>
+                <span>Sexe</span>
+                <select id="proposal-sex">
+                  <option value="">Non précisé</option>
+                  <option value="female">Femme</option>
+                  <option value="male">Homme</option>
+                </select>
+              </label>
+              <label class="proposal-notes">
+                <span>Notes</span>
+                <textarea id="proposal-notes" rows="2" placeholder="Contexte, sourçage…"></textarea>
+              </label>
+            </div>
+            <button class="btn btn-accept" type="submit">Proposer la création</button>
+            <p class="muted">La proposition ne modifie rien tant qu'elle n'est pas acceptée.</p>
+          </article>
+        </form>
         <div id="proposals" class="cards"></div>
       </section>
 

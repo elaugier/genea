@@ -97,15 +97,21 @@ Les routes HTTP sont exclusivement des lectures :
 /api/proposals  /api/search  /api/audit  /api/media/{id}  /api/events
 ```
 
-Aucune route ne crée, ne modifie ou ne supprime une entité. Une requête `POST`
-sur une route inconnue ne trouve pas de handler. Les écritures passent par la
-TUI, la CLI ou l'acceptation explicite d'une proposition.
+Les routes de lecture ne créent, ne modifient ou ne suppriment rien. Depuis
+l'[ADR 0007](adr/0007-web-proposals-write-token.md), trois routes mutantes
+existent — créer une proposition, décider une proposition — mais aucune
+n'applique une entité directement : la création n'enregistre qu'une
+proposition, et la décision déclenche le même circuit de confirmation humaine
+que la TUI. Toute requête mutante exige l'en-tête `X-Genea-Write` portant le
+jeton aléatoire par instance du serveur, servi par `/api/write-token` (même
+origine uniquement).
 
-### Absence d'authentification
+### Absence d'authentification persistante
 
-Le serveur n'a **pas** de mot de passe ni de jeton. La boucle locale n'est pas
-une frontière entre processus : tout programme local disposant d'un accès à la
-boucle locale peut se connecter à `127.0.0.1:7777`. Les protections `Host` et
+Le serveur n'a **pas** de mot de passe ni de session. Le jeton d'écriture
+protège contre les requêtes inter-sites, pas contre un processus local : tout
+programme local disposant d'un accès à la boucle locale peut se connecter à
+`127.0.0.1:7777` et lire le jeton. Les protections `Host` et
 `Origin` visent les navigateurs et le DNS rebinding, pas un processus local
 malveillant. Ne lancez pas le serveur sur une machine partagée si les données
 sont sensibles.

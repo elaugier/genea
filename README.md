@@ -45,8 +45,9 @@ cargo run -p genea-cli -- serve
 # ouvrir http://127.0.0.1:7777
 ```
 
-Le serveur refuse toute adresse non loopback. L'interface web est en lecture
-seule ; les écritures passent par le terminal, les propositions ou la CLI.
+Le serveur refuse toute adresse non loopback. L'interface web lit l'arbre et
+la chronologie, crée des propositions et décide des propositions en attente
+(ADR 0007) ; aucune mutation n'est jamais appliquée sans confirmation humaine.
 
 ### Conversation avec le fournisseur factice
 
@@ -203,7 +204,7 @@ Protocole, permissions et format des messages :
 | `genea-orchestrator` | boucle de conversation, outils typés, propositions |
 | `genea-extensions` | manifestes, confiance, hôte JSON-RPC stdio |
 | `genea-tui` | interface terminal |
-| `genea-web` | serveur Axum embarqué, API lecture seule, WebSocket |
+| `genea-web` | serveur Axum embarqué, API lecture, propositions web, WebSocket |
 | `genea-cli` | binaire `genea`, configuration et commandes |
 | `tests/e2e` | parcours complet de bout en bout |
 | `extensions/examples/lifespan` | extension d'exemple exécutable |
@@ -221,7 +222,7 @@ ni d'une interface. Voir [`docs/architecture.md`](docs/architecture.md) et
 | [`docs/providers.md`](docs/providers.md) | fournisseur `fake`, `llama-server`, Ollama, capacités |
 | [`docs/extension-protocol.md`](docs/extension-protocol.md) | manifestes, permissions, JSON-RPC stdio |
 | [`docs/security.md`](docs/security.md) | modèle de menace, web local, secrets, extensions |
-| [`docs/adr/`](docs/adr/) | décisions d'architecture (0001 à 0006) |
+| [`docs/adr/`](docs/adr/) | décisions d'architecture (0001 à 0007) |
 
 ## Données et sauvegarde
 
@@ -329,7 +330,12 @@ OS hôte. Deux images sont fournies dans `docker/` :
 
 ## Limites factuelles du MVP
 
-- L'interface web est **en lecture seule** : pas d'édition dans le navigateur.
+- L'interface web peut créer des propositions et décider des propositions en
+  attente (ADR 0007), jamais appliquer une mutation directement : toute
+  écriture reste soumise à confirmation humaine. Les formulaires restent
+  limités à la création de personnes ; les autres propositions viennent de
+  l'assistant, du terminal ou de la CLI. Les médias ne sont pas encore
+  téléversés depuis l'interface web.
 - L'orchestrateur consomme le streaming des fournisseurs qui le déclarent
   (`ai.streaming`) : les tours de conversation passent par `stream`, les
   deltas sont exposés via `Orchestrator::chat_streaming` et `genea ai chat`

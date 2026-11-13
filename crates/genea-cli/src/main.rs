@@ -76,7 +76,7 @@ enum Command {
     },
     /// Ouvre l'interface terminal.
     Tui,
-    /// Démarre l'interface web locale en lecture seule.
+    /// Démarre l'interface web locale (propositions et décisions uniquement).
     Serve {
         /// Remplace l'adresse de configuration (loopback uniquement).
         #[arg(long, value_name = "ADRESSE")]

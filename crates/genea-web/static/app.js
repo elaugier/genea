@@ -1,8 +1,10 @@
 "use strict";
 
-// The web interface is a read-only client of the embedded application state.
-// It never sends mutations: writes stay in the TUI, the CLI or confirmed
-// proposals. Change notifications arrive over the same-origin WebSocket.
+// Web client of the embedded local server. Reads render application state;
+// writes can only create proposals and decide pending ones, which a human
+// confirms. Mutating requests carry the per-process token served by
+// /api/write-token, and nothing is ever applied without confirmation.
+// Change notifications arrive over the same-origin WebSocket.
 
 const state = {
   view: "people",
@@ -13,6 +15,7 @@ const state = {
   socket: null,
   refreshTimer: null,
   timelinePerson: null,
+  writeToken: null,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -67,6 +70,25 @@ function notify(message, kind = "info") {
 
 async function api(path) {
   const response = await fetch(path, { headers: { Accept: "application/json" } });
+  return readJson(response);
+}
+
+async function apiSend(path, method, body) {
+  if (!state.writeToken) {
+    await acquireWriteToken();
+  }
+  const headers = { Accept: "application/json" };
+  if (state.writeToken) headers["X-Genea-Write"] = state.writeToken;
+  const init = { method, headers };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, init);
+  return readJson(response);
+}
+
+async function readJson(response) {
   if (!response.ok) {
     let message = `Erreur HTTP ${response.status}`;
     try {
@@ -78,6 +100,15 @@ async function api(path) {
     throw new Error(message);
   }
   return response.json();
+}
+
+async function acquireWriteToken() {
+  try {
+    const data = await api("/api/write-token");
+    state.writeToken = data.token || null;
+  } catch {
+    state.writeToken = null; // writes stay disabled until the token is available
+  }
 }
 
 function escapeDate(value) {
@@ -564,14 +595,70 @@ async function loadProposals() {
             node("summary", { text: "Contenu proposé" }),
             node("pre", { text: JSON.stringify(proposal.payload, null, 2) })
           ),
-          proposal.status === "pending"
-            ? node("p", { class: "muted" }, "À confirmer dans le terminal : /accepter ", proposal.id, " ou /rejeter ", proposal.id)
-            : null
+          proposal.status === "pending" ? proposalActions(view) : null
         )
       );
     }
   } catch (error) {
     failure(container, error);
+  }
+}
+
+function proposalActions(view) {
+  const id = view.proposal.id;
+  const actions = node("div", { class: "proposal-actions" });
+  const accept = node("button", { class: "btn btn-accept", type: "button", text: "Accepter" });
+  const reject = node("button", { class: "btn btn-reject", type: "button", text: "Rejeter" });
+  accept.addEventListener("click", () => decideProposal(id, "accept"));
+  reject.addEventListener("click", () => decideProposal(id, "reject"));
+  actions.append(accept, reject);
+  return actions;
+}
+
+async function decideProposal(id, decision) {
+  try {
+    await apiSend(`/api/proposals/${encodeURIComponent(id)}/${decision}`, "POST");
+    notify(
+      decision === "accept"
+        ? "Proposition acceptée : la mutation est appliquée."
+        : "Proposition rejetée : rien n'a été écrit.",
+      "ok"
+    );
+    loadProposals();
+    loadStats();
+    refreshPendingCount();
+  } catch (error) {
+    notify(`Décision impossible : ${error.message}`, "error");
+  }
+}
+
+async function submitPersonProposal(event) {
+  event.preventDefault();
+  const name = $("#proposal-name").value.trim();
+  const sex = $("#proposal-sex").value || null;
+  const notes = $("#proposal-notes").value.trim();
+  if (!name) {
+    notify("Un nom est nécessaire pour proposer une personne.", "error");
+    return;
+  }
+  const mutation = {
+    type: "create_person",
+    command: {
+      names: [{ value: name, kind: "birth", is_primary: true }],
+      sex,
+      notes: notes || null,
+    },
+  };
+  try {
+    const view = await apiSend("/api/proposals", "POST", {
+      mutation,
+      rationale: `Personne « ${name} » proposée depuis l'interface web locale.`,
+    });
+    notify(`Proposition « ${view.proposal.title} » créée ; elle attend votre confirmation.`);
+    $("#proposal-form").reset();
+    loadProposals();
+  } catch (error) {
+    notify(`Proposition impossible : ${error.message}`, "error");
   }
 }
 
@@ -700,3 +787,5 @@ loadStats();
 refreshPendingCount();
 loadPeople("");
 connectEvents();
+acquireWriteToken();
+$("#proposal-form").addEventListener("submit", submitPersonProposal);

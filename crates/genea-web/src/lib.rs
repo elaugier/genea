@@ -1,11 +1,12 @@
-//! Embedded, loopback-only visualisation server.
+//! Embedded, loopback-only visualisation and proposal server.
 //!
-//! The MVP web interface is deliberately read-only: it renders the same
-//! application state as the TUI and receives change notifications over a
-//! WebSocket. Mutations happen through the TUI, the CLI or confirmed
-//! proposals. Every request is checked for a loopback `Host` (and, when
-//! present, `Origin`) so that a local server cannot be reached by a public
-//! DNS name or embedded from a remote page.
+//! The web interface renders the same application state as the TUI and
+//! receives change notifications over a WebSocket. Mutations are never
+//! applied from a browser: the web can only *create* proposals and *decide*
+//! them, mirroring the confirmation circuit of the terminal. Every writing
+//! request requires the per-process token served by `/api/write-token`; every
+//! request (read or write) is checked for a loopback `Host` and, when
+//! present, a loopback `Origin`. See ADR 0007.
 
 #![forbid(unsafe_code)]
 
@@ -13,12 +14,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use genea_application::{Application, ApplicationError, PersonSummary};
+use genea_application::{
+    Actor, Application, ApplicationError, PersonSummary, ProposalView, ProposedMutation,
+};
 use genea_domain::{EntityKind, MediaId, PersonId};
 use genea_storage_api::{Page, PageRequest, PersonFilter, ProposalStatus, SearchHit, StoreStats};
 use serde::{Deserialize, Serialize};
@@ -26,10 +29,14 @@ use serde_json::json;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const APP_JS: &str = include_str!("../static/app.js");
 const APP_CSS: &str = include_str!("../static/app.css");
+
+/// Header carrying the write token on mutating requests.
+const WRITE_TOKEN_HEADER: &str = "x-genea-write";
 
 #[derive(Debug, Error)]
 pub enum WebError {
@@ -41,9 +48,32 @@ pub enum WebError {
 
 type SharedApp = Arc<Application>;
 
+/// Processor-wide state shared by all handlers.
+struct WebState {
+    application: SharedApp,
+    /// Random token regenerated on every `router` call, i.e. every process.
+    write_token: String,
+}
+
+fn web_state(application: SharedApp) -> Arc<WebState> {
+    Arc::new(WebState {
+        application,
+        write_token: Uuid::new_v4().simple().to_string(),
+    })
+}
+
 /// Builds the HTTP router. Exposed separately so tests and embedders can serve
-/// it with their own listener while keeping the security middleware.
+/// it with their own listener while keeping the security middleware. A fresh
+/// write token is generated for every router instance.
 pub fn router(application: SharedApp) -> Router {
+    let state = web_state(application);
+    // Writing routes refuse requests without the per-process token before any
+    // body is read, so no attacker-controlled payload is even parsed.
+    let writes = Router::new()
+        .route("/api/proposals", post(create_proposal))
+        .route("/api/proposals/{id}/accept", post(accept_proposal))
+        .route("/api/proposals/{id}/reject", post(reject_proposal))
+        .layer(middleware::from_fn_with_state(state.clone(), write_guard));
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(script))
@@ -56,12 +86,14 @@ pub fn router(application: SharedApp) -> Router {
         .route("/api/timeline", get(timeline))
         .route("/api/sources", get(sources))
         .route("/api/proposals", get(proposals))
+        .route("/api/write-token", get(write_token))
         .route("/api/search", get(search))
         .route("/api/audit", get(audit))
         .route("/api/media/{id}", get(media))
         .route("/api/events", get(events))
+        .merge(writes)
         .layer(middleware::from_fn(local_guard))
-        .with_state(application)
+        .with_state(state)
 }
 
 /// Binds and serves until the process is stopped.
@@ -184,7 +216,8 @@ async fn stylesheet() -> Response {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], APP_CSS).into_response()
 }
 
-async fn health(State(application): State<SharedApp>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn health(State(web): State<Arc<WebState>>) -> Result<Json<serde_json::Value>, ApiError> {
+    let application = &web.application;
     let schema_version = application.repository().schema_version().await?;
     Ok(Json(json!({
         "status": "ok",
@@ -192,7 +225,8 @@ async fn health(State(application): State<SharedApp>) -> Result<Json<serde_json:
     })))
 }
 
-async fn stats(State(application): State<SharedApp>) -> Result<Json<StoreStats>, ApiError> {
+async fn stats(State(web): State<Arc<WebState>>) -> Result<Json<StoreStats>, ApiError> {
+    let application = &web.application;
     Ok(Json(application.stats().await?))
 }
 
@@ -212,9 +246,10 @@ struct PeopleResponse {
 }
 
 async fn people(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     Query(query): Query<PeopleQuery>,
 ) -> Result<Json<PeopleResponse>, ApiError> {
+    let application = &web.application;
     let request = PageRequest::new(query.limit.unwrap_or(100), query.offset.unwrap_or(0));
     let page = match query.q.as_deref().map(str::trim) {
         Some(text) if !text.is_empty() => {
@@ -238,9 +273,10 @@ async fn people(
 }
 
 async fn person(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     Path(id): Path<String>,
 ) -> Result<Json<genea_application::PersonDetail>, ApiError> {
+    let application = &web.application;
     let id = PersonId::new(&id).map_err(|e| ApiError::invalid_id(&e))?;
     Ok(Json(application.person_detail(&id).await?))
 }
@@ -251,10 +287,11 @@ struct TreeQuery {
 }
 
 async fn person_tree(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     Path(id): Path<String>,
     Query(query): Query<TreeQuery>,
 ) -> Result<Json<genea_application::TreeView>, ApiError> {
+    let application = &web.application;
     let id = PersonId::new(&id).map_err(|e| ApiError::invalid_id(&e))?;
     Ok(Json(application.tree(&id, query.depth.unwrap_or(3)).await?))
 }
@@ -266,9 +303,10 @@ struct TimelineQuery {
 }
 
 async fn timeline(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     Query(query): Query<TimelineQuery>,
 ) -> Result<Json<genea_application::TimelineView>, ApiError> {
+    let application = &web.application;
     let person = query
         .person
         .as_deref()
@@ -289,9 +327,10 @@ struct PageQuery {
 }
 
 async fn sources(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<genea_domain::Source>>, ApiError> {
+    let application = &web.application;
     let page = PageRequest::new(query.limit.unwrap_or(200), query.offset.unwrap_or(0));
     Ok(Json(application.repository().list_sources(page).await?))
 }
@@ -302,9 +341,10 @@ struct ProposalQuery {
 }
 
 async fn proposals(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     Query(query): Query<ProposalQuery>,
 ) -> Result<Json<Vec<genea_application::ProposalView>>, ApiError> {
+    let application = &web.application;
     let status = query
         .status
         .as_deref()
@@ -321,9 +361,10 @@ struct SearchQuery {
 }
 
 async fn search(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Page<SearchHit>>, ApiError> {
+    let application = &web.application;
     let text = query.q.unwrap_or_default();
     let limit = query.limit.unwrap_or(50);
     Ok(Json(
@@ -339,9 +380,10 @@ struct AuditQuery {
 }
 
 async fn audit(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     Query(query): Query<AuditQuery>,
 ) -> Result<Json<Vec<genea_storage_api::AuditRecord>>, ApiError> {
+    let application = &web.application;
     Ok(Json(
         application
             .repository()
@@ -351,9 +393,10 @@ async fn audit(
 }
 
 async fn media(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
+    let application = &web.application;
     let id = MediaId::new(&id).map_err(|e| ApiError::invalid_id(&e))?;
     let media = application
         .repository()
@@ -379,9 +422,10 @@ async fn media(
 }
 
 async fn events(
-    State(application): State<SharedApp>,
+    State(web): State<Arc<WebState>>,
     upgrade: axum::extract::WebSocketUpgrade,
 ) -> Response {
+    let application = web.application.clone();
     upgrade.on_upgrade(move |socket| push_events(socket, application))
 }
 
@@ -428,6 +472,103 @@ async fn push_events(mut socket: axum::extract::ws::WebSocket, application: Shar
         }
     }
     debug!("web UI change-notification stream closed");
+}
+
+// ------------------------------------------------------------------ writes
+
+/// Constant-time comparison; the token is local, but cheap to do right.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+        == 0
+        && !left.is_empty()
+}
+
+/// Serves the per-process write token. The same-origin policy prevents other
+/// origins from reading it; `local_guard` refuses non-loopback requests.
+async fn write_token(State(web): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    Json(json!({ "token": web.write_token }))
+}
+
+async fn write_guard(
+    axum::extract::State(web): axum::extract::State<Arc<WebState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if token_is_valid(request.headers(), &web) {
+        next.run(request).await
+    } else {
+        warn!("rejected write request without a valid write token");
+        forbidden("jeton d'écriture manquant ou invalide")
+    }
+}
+
+fn token_is_valid(headers: &HeaderMap, web: &WebState) -> bool {
+    headers
+        .get(WRITE_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|token| constant_time_eq(token.as_bytes(), web.write_token.as_bytes()))
+}
+
+#[derive(Debug, Deserialize)]
+struct ProposalRequest {
+    mutation: ProposedMutation,
+    #[serde(default)]
+    rationale: Option<String>,
+}
+
+/// Records a proposal from the browser. Nothing is applied; a human must
+/// confirm (accept) before the mutation reaches the store.
+async fn create_proposal(
+    State(web): State<Arc<WebState>>,
+    Json(request): Json<ProposalRequest>,
+) -> Result<(StatusCode, Json<ProposalView>), ApiError> {
+    let proposer = Actor::new("web:browser");
+    let rationale = request
+        .rationale
+        .filter(|rationale| !rationale.trim().is_empty())
+        .unwrap_or_else(|| "Proposition créée depuis l'interface web locale.".to_owned());
+    let proposal = web
+        .application
+        .propose(request.mutation, None, rationale, &proposer)
+        .await?;
+    let view = web
+        .application
+        .proposal(&proposal.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("proposition", &proposal.id))?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn accept_proposal(
+    State(web): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ProposalView>, ApiError> {
+    web.application.accept_proposal(&id, &Actor::user()).await?;
+    let view = web
+        .application
+        .proposal(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("proposition", &id))?;
+    Ok(Json(view))
+}
+
+async fn reject_proposal(
+    State(web): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ProposalView>, ApiError> {
+    web.application.reject_proposal(&id, &Actor::user()).await?;
+    let view = web
+        .application
+        .proposal(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("proposition", &id))?;
+    Ok(Json(view))
 }
 
 // ------------------------------------------------------------------ errors

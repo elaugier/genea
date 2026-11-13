@@ -228,3 +228,5 @@ Détails : [`extension-protocol.md`](extension-protocol.md).
   JSON-RPC stdio.
 - [ADR 0006](adr/0006-read-only-loopback-web.md) : interface web locale en
   lecture seule.
+- [ADR 0007](adr/0007-web-proposals-write-token.md) : propositions et
+  décisions depuis le navigateur, avec jeton d'écriture local.
