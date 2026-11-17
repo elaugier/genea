@@ -6,9 +6,11 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+use genea_ai_fake::FakeProvider;
 use genea_application::Application;
 use genea_application::demo::seed_demo;
 use genea_media_local::LocalMediaStore;
+use genea_orchestrator::Orchestrator;
 use genea_storage_sqlite::SqliteStore;
 use genea_web::router;
 use tempfile::TempDir;
@@ -235,6 +237,39 @@ async fn oneshot_json(
     (status, value)
 }
 
+fn chat_app(harness: &Harness) -> Router {
+    let orchestrator = Arc::new(Orchestrator::new(
+        Arc::clone(&harness.application),
+        Arc::new(FakeProvider::new()),
+    ));
+    genea_web::router_with_chat(Arc::clone(&harness.application), orchestrator)
+}
+
+async fn write_token(app: &Router) -> String {
+    let (status, value) = oneshot_json(app, get("/api/write-token")).await;
+    assert_eq!(status, StatusCode::OK);
+    value["token"].as_str().expect("token").to_owned()
+}
+
+async fn oneshot_text(app: &Router, request: Request<Body>) -> (StatusCode, String, String) {
+    let response = app.clone().oneshot(request).await.expect("router response");
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes");
+    (
+        status,
+        content_type,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
 fn person_mutation(name: &str) -> serde_json::Value {
     serde_json::json!({
         "mutation": {
@@ -344,6 +379,289 @@ async fn web_proposals_require_a_token_and_apply_only_on_accept() {
     let (_, audit) = oneshot_json(&app, get("/api/audit?limit=200")).await;
     let audit = audit.to_string();
     assert!(audit.contains("web:browser"));
+}
+
+#[tokio::test]
+async fn browser_forms_create_relationship_event_and_source_proposals() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+
+    let (_, people) = oneshot_json(&app, get("/api/people?limit=20")).await;
+    let other = people["items"]
+        .as_array()
+        .expect("people")
+        .iter()
+        .find_map(|person| {
+            let id = person["id"].as_str()?;
+            (id != harness.root_id).then(|| id.to_owned())
+        })
+        .expect("a second person");
+    let before = harness.application.stats().await.expect("stats");
+
+    let relationship = serde_json::json!({
+        "mutation": {
+            "type": "create_relationship",
+            "command": {
+                "kind": {"type": "parent_child", "kind": "biological"},
+                "participants": [
+                    {"person_id": harness.root_id, "role": "parent"},
+                    {"person_id": other, "role": "child"}
+                ],
+                "start_date": "vers 1900",
+                "end_date": null,
+                "notes": "formulaire web"
+            }
+        },
+        "rationale": "Relation proposée depuis le navigateur."
+    });
+    let (status, view) =
+        oneshot_json(&app, post("/api/proposals", Some(&token), &relationship)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let id = view["proposal"]["id"].as_str().expect("id").to_owned();
+    assert_eq!(view["mutation"]["type"], "create_relationship");
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        harness
+            .application
+            .stats()
+            .await
+            .expect("stats")
+            .relationships,
+        before.relationships + 1
+    );
+
+    let event = serde_json::json!({
+        "mutation": {
+            "type": "create_event",
+            "command": {
+                "kind": "residence",
+                "date": "entre 1900 et 1910",
+                "place": "Lyon",
+                "participants": [
+                    {"person_id": harness.root_id, "role": "subject"}
+                ],
+                "description": "Domicile attesté"
+            }
+        }
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &event)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let id = view["proposal"]["id"].as_str().expect("id").to_owned();
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        harness.application.stats().await.expect("stats").events,
+        before.events + 1
+    );
+
+    let source = serde_json::json!({
+        "mutation": {
+            "type": "create_source",
+            "command": {
+                "kind": "archive",
+                "title": "Registre des naissances de Lyon",
+                "archive_reference": "3E 42",
+                "repository": "Archives municipales de Lyon",
+                "description": null,
+                "url": "https://archives.example.org/3E42",
+                "consultation_notes": null
+            }
+        }
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &source)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let id = view["proposal"]["id"].as_str().expect("id").to_owned();
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        harness.application.stats().await.expect("stats").sources,
+        before.sources + 1
+    );
+}
+
+#[tokio::test]
+async fn invalid_form_dates_and_urls_are_rejected_before_any_proposal() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let before = harness.application.stats().await.expect("stats");
+
+    let bad_date = serde_json::json!({
+        "mutation": {
+            "type": "create_event",
+            "command": {
+                "kind": "birth",
+                "date": "pas une date",
+                "participants": [
+                    {"person_id": harness.root_id, "role": "subject"}
+                ]
+            }
+        }
+    });
+    let (status, body) = oneshot_json(&app, post("/api/proposals", Some(&token), &bad_date)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error")
+            .to_lowercase()
+            .contains("date"),
+        "{body}"
+    );
+
+    let bad_url = serde_json::json!({
+        "mutation": {
+            "type": "create_source",
+            "command": {
+                "kind": "document",
+                "title": "Source invalide",
+                "url": "javascript:alert(1)"
+            }
+        }
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &bad_url)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let id = view["proposal"]["id"].as_str().expect("id").to_owned();
+    let (status, body) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"].as_str().expect("error").contains("http://"),
+        "{body}"
+    );
+
+    assert_eq!(
+        harness
+            .application
+            .stats()
+            .await
+            .expect("stats")
+            .schema_version,
+        before.schema_version
+    );
+    assert_eq!(
+        harness.application.stats().await.expect("stats").sources,
+        before.sources
+    );
+    let (_, proposals) = oneshot_json(&app, get("/api/proposals?status=pending")).await;
+    assert_eq!(proposals.as_array().expect("proposals").len(), 1);
+    let (_, all) = oneshot_json(&app, get("/api/proposals")).await;
+    assert!(all.as_array().expect("proposals").iter().any(|view| {
+        view["proposal"]["status"] == "failed"
+            && view["proposal"]["title"]
+                .as_str()
+                .is_some_and(|title| title.contains("Source invalide"))
+    }));
+}
+
+#[tokio::test]
+async fn chat_streams_a_reply_and_leaves_writes_as_proposals() {
+    let harness = harness().await;
+    let app = chat_app(&harness);
+    let token = write_token(&app).await;
+    let before_people = harness.application.stats().await.expect("stats").people;
+
+    let (status, _, _) = oneshot_text(
+        &app,
+        post("/api/chat", None, &serde_json::json!({"message": "aide"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, body) = oneshot_text(
+        &app,
+        post(
+            "/api/chat",
+            Some(&token),
+            &serde_json::json!({"message": "   "}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("vide"), "{body}");
+
+    let (status, content_type, body) = oneshot_text(
+        &app,
+        post(
+            "/api/chat",
+            Some(&token),
+            &serde_json::json!({"message": "crée une personne Jeanne Web"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "{content_type}"
+    );
+    assert!(body.contains("event: delta"), "{body}");
+    assert!(body.contains("event: done"), "{body}");
+    assert!(body.contains("Jeanne Web"), "{body}");
+    assert_eq!(
+        harness.application.stats().await.expect("stats").people,
+        before_people
+    );
+
+    let (_, proposals) = oneshot_json(&app, get("/api/proposals?status=pending")).await;
+    let proposals = proposals.as_array().expect("proposals");
+    assert_eq!(proposals.len(), 2);
+    assert!(proposals.iter().any(|view| {
+        view["proposal"]["actor"] == "ai:fake"
+            && view["proposal"]["title"]
+                .as_str()
+                .is_some_and(|title| title.contains("Jeanne Web"))
+    }));
+}
+
+#[tokio::test]
+async fn chat_is_unavailable_without_an_orchestrator() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let (status, body) = oneshot_json(
+        &app,
+        post(
+            "/api/chat",
+            Some(&token),
+            &serde_json::json!({"message": "aide"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body["error"].as_str().expect("error").contains("assistant"));
 }
 
 #[tokio::test]

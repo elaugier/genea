@@ -97,6 +97,7 @@ trois routes mutantes existent :
 POST /api/proposals
 POST /api/proposals/{id}/accept
 POST /api/proposals/{id}/reject
+POST /api/chat
 ```
 
 Aucune n'applique une entité directement. La création enregistre une
@@ -104,6 +105,12 @@ proposition avec l'acteur `web:browser` ; l'acceptation déclenche le même
 circuit applicatif que la TUI (`Application::accept_proposal`), avec
 confirmation humaine explicite, acteur `user` et audit complet. Le rejet ne
 modifie aucune entité.
+
+`POST /api/chat` exécute un tour de conversation via l'orchestrateur configuré
+et renvoie des server-sent events (`delta`, puis `done` ou `error`). Il écrit
+l'historique de conversation et peut créer des propositions avec l'acteur
+`ai:<provider>` ; il ne peut pas créer de personne, relation, événement ou
+source directement. Le mode `router` sans orchestrateur répond `503`.
 
 Toute requête mutante exige l'en-tête `X-Genea-Write` portant un jeton
 aléatoire généré par instance de serveur et servi par `GET /api/write-token`
@@ -289,7 +296,9 @@ au compte.
 - Aucun crate n'active `unsafe` ; le workspace interdit `unsafe_code`.
 - Le fournisseur `fake` ne fait aucun accès réseau.
 - L'adaptateur OpenAI n'appelle que l'URL configurée.
-- Le serveur web n'émet aucune requête sortante.
+- Le serveur web n'émet aucune requête sortante en dehors du fournisseur de
+  modèle configuré ; l'onglet Assistant applique donc les mêmes règles
+  `allow_remote_data` que la CLI et la TUI.
 - Le premier build télécharge les dépendances Cargo ; ensuite, l'exécution hors
   ligne avec `fake` ne nécessite aucun réseau.
 
@@ -302,10 +311,14 @@ au compte.
 - Pas de signature ni de vérification d'intégrité des manifestes.
 - Pas de limitation de débit ni de verrouillage de compte.
 - Pas de politique de rétention ou d'effacement automatique des conversations.
+  L'onglet Assistant conserve l'historique dans SQLite ; seul l'identifiant de
+  conversation courante reste en mémoire du navigateur.
 - L'import GEDCOM est disponible pour un sous-ensemble de la norme et suppose
   un fichier de confiance ; il n'existe pas de limite de taille ni de défense
   contre un fichier pathologique. Les médias ne sont pas importés ni téléversés
   depuis l'interface web.
+- Le chat web n'a pas de limite de débit : un onglet peut enchaîner les tours
+  et les appels d'outils dans la limite `MAX_TOOL_ROUNDS` de l'orchestrateur.
 - `allow_remote_data` est un consentement global, pas une liste d'hôtes
   autorisés ; changez `base_url` avec la même prudence.
 

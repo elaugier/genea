@@ -27,6 +27,7 @@
     <nav class="sidebar" aria-label="Sections">
       <button class="nav-item is-active" data-view="people" type="button">Personnes</button>
       <button class="nav-item" data-view="timeline" type="button">Chronologie</button>
+      <button class="nav-item" data-view="chat" type="button">Assistant</button>
       <button class="nav-item" data-view="sources" type="button">Sources</button>
       <button class="nav-item" data-view="proposals" type="button">Propositions <span id="proposal-count" class="badge" hidden></span></button>
       <button class="nav-item" data-view="audit" type="button">Journal d’audit</button>
@@ -64,6 +65,28 @@
         <ol id="timeline" class="timeline"></ol>
       </section>
 
+      <section id="view-chat" class="view" aria-labelledby="chat-title" hidden>
+        <div class="view-head">
+          <h2 id="chat-title">Assistant</h2>
+          <div class="chat-actions">
+            <span id="chat-status" class="muted" aria-live="polite">Prêt.</span>
+            <button id="chat-reset" class="btn" type="button">Nouvelle conversation</button>
+          </div>
+        </div>
+        <p class="muted">
+          Le fournisseur configuré répond en continu. Ses écritures deviennent des
+          propositions à confirmer : aucune mutation n’est appliquée automatiquement.
+        </p>
+        <div id="chat-log" class="chat-log" aria-live="polite">
+          <p class="empty">Posez une question sur vos données ou demandez une proposition.</p>
+        </div>
+        <form id="chat-form" class="chat-form" autocomplete="off">
+          <label class="sr-only" for="chat-input">Message</label>
+          <textarea id="chat-input" rows="3" placeholder="Ex. : cherche Aurélie, arbre de Marcel Verdier, crée une personne Jeanne Martin"></textarea>
+          <button id="chat-send" class="btn btn-accept" type="submit">Envoyer</button>
+        </form>
+      </section>
+
       <section id="view-sources" class="view" aria-labelledby="sources-title" hidden>
         <div class="view-head"><h2 id="sources-title">Sources</h2></div>
         <div id="sources" class="cards"></div>
@@ -76,29 +99,208 @@
         </div>
         <form id="proposal-form" class="proposal-form" autocomplete="off">
           <article class="card">
-            <h3>Proposer une personne</h3>
+            <h3>Proposer une écriture</h3>
             <div class="proposal-fields">
               <label>
-                <span>Nom</span>
-                <input id="proposal-name" type="text" placeholder="Jeanne Dupont" required>
-              </label>
-              <label>
-                <span>Sexe</span>
-                <select id="proposal-sex">
-                  <option value="">Non précisé</option>
-                  <option value="female">Femme</option>
-                  <option value="male">Homme</option>
+                <span>Type de proposition</span>
+                <select id="proposal-kind">
+                  <option value="person">Personne</option>
+                  <option value="relationship">Relation</option>
+                  <option value="event">Événement</option>
+                  <option value="source">Source</option>
                 </select>
               </label>
-              <label class="proposal-notes">
-                <span>Notes</span>
-                <textarea id="proposal-notes" rows="2" placeholder="Contexte, sourçage…"></textarea>
+              <label>
+                <span>Motif (facultatif)</span>
+                <input id="proposal-rationale" type="text" placeholder="Pourquoi cette proposition ?">
               </label>
             </div>
-            <button class="btn btn-accept" type="submit">Proposer la création</button>
-            <p class="muted">La proposition ne modifie rien tant qu'elle n'est pas acceptée.</p>
+
+            <fieldset class="proposal-group" data-proposal-group="person">
+              <legend>Personne</legend>
+              <div class="proposal-fields">
+                <label>
+                  <span>Nom</span>
+                  <input id="proposal-name" type="text" placeholder="Jeanne Dupont">
+                </label>
+                <label>
+                  <span>Sexe</span>
+                  <select id="proposal-sex">
+                    <option value="">Non précisé</option>
+                    <option value="female">Femme</option>
+                    <option value="male">Homme</option>
+                    <option value="intersex">Intersexe</option>
+                  </select>
+                </label>
+                <label class="proposal-notes">
+                  <span>Notes</span>
+                  <textarea id="proposal-notes" rows="2" placeholder="Contexte, sourçage…"></textarea>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="proposal-group" data-proposal-group="relationship" hidden>
+              <legend>Relation</legend>
+              <div class="proposal-fields">
+                <label>
+                  <span>Famille</span>
+                  <select id="relation-family">
+                    <option value="parent_child">Filiation</option>
+                    <option value="spousal">Union</option>
+                    <option value="sibling">Fratrie</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Précision</span>
+                  <select id="relation-kind"></select>
+                </label>
+                <label>
+                  <span>Personne A (rôle principal)</span>
+                  <input id="relation-person-a" type="text" list="people-options" placeholder="Nom ou identifiant">
+                </label>
+                <label>
+                  <span>Personne B</span>
+                  <input id="relation-person-b" type="text" list="people-options" placeholder="Nom ou identifiant">
+                </label>
+                <label>
+                  <span>Début (facultatif)</span>
+                  <input id="relation-start" type="text" placeholder="1900, vers 1900, entre 1900 et 1910…">
+                </label>
+                <label>
+                  <span>Fin (facultatif)</span>
+                  <input id="relation-end" type="text" placeholder="Date de fin">
+                </label>
+                <label class="proposal-notes">
+                  <span>Notes</span>
+                  <textarea id="relation-notes" rows="2" placeholder="Contexte, sourçage…"></textarea>
+                </label>
+              </div>
+              <p id="relation-help" class="muted"></p>
+            </fieldset>
+
+            <fieldset class="proposal-group" data-proposal-group="event" hidden>
+              <legend>Événement</legend>
+              <div class="proposal-fields">
+                <label>
+                  <span>Type</span>
+                  <select id="event-kind">
+                    <option value="birth">Naissance</option>
+                    <option value="death">Décès</option>
+                    <option value="marriage">Mariage</option>
+                    <option value="divorce">Divorce</option>
+                    <option value="baptism">Baptême</option>
+                    <option value="burial">Sépulture</option>
+                    <option value="residence">Résidence</option>
+                    <option value="occupation">Profession</option>
+                    <option value="military_service">Service militaire</option>
+                    <option value="migration">Migration</option>
+                    <option value="custom">Type personnalisé…</option>
+                  </select>
+                </label>
+                <label id="event-custom-wrap" hidden>
+                  <span>Type personnalisé</span>
+                  <input id="event-custom-kind" type="text" placeholder="naturalisation">
+                </label>
+                <label>
+                  <span>Date (facultatif)</span>
+                  <input id="event-date" type="text" placeholder="12/05/1900, vers 1900…">
+                </label>
+                <label>
+                  <span>Lieu (facultatif)</span>
+                  <input id="event-place" type="text" placeholder="Lyon">
+                </label>
+                <label>
+                  <span>Participant principal</span>
+                  <input id="event-person-1" type="text" list="people-options" placeholder="Nom ou identifiant">
+                </label>
+                <label>
+                  <span>Rôle du participant</span>
+                  <select id="event-role-1">
+                    <option value="subject">Sujet</option>
+                    <option value="spouse">Conjoint·e</option>
+                    <option value="parent">Parent</option>
+                    <option value="child">Enfant</option>
+                    <option value="witness">Témoin</option>
+                    <option value="officiant">Officiant</option>
+                    <option value="informant">Informateur</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Second participant (facultatif)</span>
+                  <input id="event-person-2" type="text" list="people-options" placeholder="Nom ou identifiant">
+                </label>
+                <label>
+                  <span>Rôle du second participant</span>
+                  <select id="event-role-2">
+                    <option value="spouse">Conjoint·e</option>
+                    <option value="subject">Sujet</option>
+                    <option value="parent">Parent</option>
+                    <option value="child">Enfant</option>
+                    <option value="witness">Témoin</option>
+                    <option value="officiant">Officiant</option>
+                    <option value="informant">Informateur</option>
+                  </select>
+                </label>
+                <label class="proposal-notes">
+                  <span>Description</span>
+                  <textarea id="event-description" rows="2" placeholder="Détails utiles…"></textarea>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="proposal-group" data-proposal-group="source" hidden>
+              <legend>Source</legend>
+              <div class="proposal-fields">
+                <label>
+                  <span>Type</span>
+                  <select id="source-kind">
+                    <option value="civil_register">État civil</option>
+                    <option value="parish_register">Registre paroissial</option>
+                    <option value="archive">Archive</option>
+                    <option value="document">Document</option>
+                    <option value="photograph">Photographie</option>
+                    <option value="oral_testimony">Témoignage</option>
+                    <option value="publication">Publication</option>
+                    <option value="database">Base de données</option>
+                    <option value="custom">Type personnalisé…</option>
+                  </select>
+                </label>
+                <label id="source-custom-wrap" hidden>
+                  <span>Type personnalisé</span>
+                  <input id="source-custom-kind" type="text" placeholder="registre notarial">
+                </label>
+                <label>
+                  <span>Titre</span>
+                  <input id="source-title" type="text" placeholder="Registre des naissances de Lyon">
+                </label>
+                <label>
+                  <span>Référence d’archive</span>
+                  <input id="source-archive" type="text" placeholder="3E 42">
+                </label>
+                <label>
+                  <span>Dépôt</span>
+                  <input id="source-repository" type="text" placeholder="Archives municipales de Lyon">
+                </label>
+                <label class="proposal-notes">
+                  <span>URL (facultatif)</span>
+                  <input id="source-url" type="url" placeholder="https://archives.example.org/3E42">
+                </label>
+                <label class="proposal-notes">
+                  <span>Description</span>
+                  <textarea id="source-description" rows="2"></textarea>
+                </label>
+                <label class="proposal-notes">
+                  <span>Notes de consultation</span>
+                  <textarea id="source-consultation" rows="2"></textarea>
+                </label>
+              </div>
+            </fieldset>
+
+            <button class="btn btn-accept" type="submit">Créer la proposition</button>
+            <p class="muted">La proposition ne modifie rien tant qu’elle n’est pas acceptée.</p>
           </article>
         </form>
+        <datalist id="people-options"></datalist>
         <div id="proposals" class="cards"></div>
       </section>
 

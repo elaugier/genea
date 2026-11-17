@@ -16,6 +16,12 @@ const state = {
   refreshTimer: null,
   timelinePerson: null,
   writeToken: null,
+  peopleDirectory: [],
+  chat: {
+    conversationId: null,
+    busy: false,
+    streamed: "",
+  },
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -135,6 +141,7 @@ function failure(container, error) {
 const viewSections = {
   people: "view-people",
   timeline: "view-timeline",
+  chat: "view-chat",
   sources: "view-sources",
   proposals: "view-proposals",
   audit: "view-audit",
@@ -151,6 +158,7 @@ function switchView(view) {
   $("#main").focus({ preventScroll: true });
   if (view === "people") loadPeople(state.search);
   if (view === "timeline") showTimeline(state.timelinePerson);
+  if (view === "chat") $("#chat-input").focus();
   if (view === "sources") loadSources();
   if (view === "proposals") loadProposals();
   if (view === "audit") loadAudit();
@@ -176,6 +184,7 @@ async function loadPeople(query) {
     const suffix = query ? `&q=${encodeURIComponent(query)}` : "";
     const data = await api(`/api/people?limit=200${suffix}`);
     state.people = data.items;
+    if (!query) rememberPeople(data.items);
     count.textContent =
       data.total === 0
         ? "Aucune personne."
@@ -202,6 +211,43 @@ async function loadPeople(query) {
     count.textContent = "";
     failure(list, error);
   }
+}
+
+// -------------------------------------------------------- people directory
+
+function rememberPeople(people) {
+  state.peopleDirectory = people;
+  const options = $("#people-options");
+  if (!options) return;
+  options.replaceChildren();
+  for (const person of people) {
+    options.append(
+      node("option", {
+        value: person.id,
+        label: `${person.name} · ${person.id}`,
+      })
+    );
+  }
+}
+
+function resolvePersonInput(value, label) {
+  const text = String(value || "").trim();
+  if (!text) throw new Error(`${label} est nécessaire.`);
+  const exact = state.peopleDirectory.find((person) => person.id === text);
+  if (exact) return exact.id;
+  const matches = state.peopleDirectory.filter(
+    (person) => person.name.trim().toLowerCase() === text.toLowerCase()
+  );
+  if (matches.length === 1) return matches[0].id;
+  if (matches.length > 1) {
+    throw new Error(
+      `${label} est ambigu : ${matches
+        .map((person) => `${person.name} (${person.id})`)
+        .join(", ")}. Utilisez un identifiant.`
+    );
+  }
+  if (!/\s/.test(text)) return text;
+  throw new Error(`${label} introuvable : « ${text} ».`);
 }
 
 async function loadPerson(id) {
@@ -562,6 +608,19 @@ async function loadSources() {
 
 // ----------------------------------------------------------------- proposals
 
+const mutationLabels = {
+  create_person: "création de personne",
+  create_relationship: "création de relation",
+  create_event: "création d’événement",
+  create_source: "création de source",
+  create_assertion: "création d’assertion",
+};
+
+function mutationLabel(mutation) {
+  const code = mutation && mutation.type;
+  return mutationLabels[code] || code || "inconnue";
+}
+
 async function loadProposals() {
   const container = $("#proposals");
   container.replaceChildren(node("p", { class: "empty" }, "Chargement…"));
@@ -588,7 +647,7 @@ async function loadProposals() {
           ),
           node("p", { class: "muted", text: `Acteur : ${proposal.actor} · ${proposal.id}` }),
           proposal.rationale ? node("p", { text: proposal.rationale }) : null,
-          node("p", { class: "muted", text: `Mutation : ${view.mutation.kind_code || "inconnue"}` }),
+          node("p", { class: "muted", text: `Mutation : ${mutationLabel(view.mutation)}` }),
           node(
             "details",
             {},
@@ -604,18 +663,18 @@ async function loadProposals() {
   }
 }
 
-function proposalActions(view) {
+function proposalActions(view, onDecided) {
   const id = view.proposal.id;
   const actions = node("div", { class: "proposal-actions" });
   const accept = node("button", { class: "btn btn-accept", type: "button", text: "Accepter" });
   const reject = node("button", { class: "btn btn-reject", type: "button", text: "Rejeter" });
-  accept.addEventListener("click", () => decideProposal(id, "accept"));
-  reject.addEventListener("click", () => decideProposal(id, "reject"));
+  accept.addEventListener("click", () => decideProposal(id, "accept", onDecided));
+  reject.addEventListener("click", () => decideProposal(id, "reject", onDecided));
   actions.append(accept, reject);
   return actions;
 }
 
-async function decideProposal(id, decision) {
+async function decideProposal(id, decision, onDecided) {
   try {
     await apiSend(`/api/proposals/${encodeURIComponent(id)}/${decision}`, "POST");
     notify(
@@ -624,6 +683,7 @@ async function decideProposal(id, decision) {
         : "Proposition rejetée : rien n'a été écrit.",
       "ok"
     );
+    if (typeof onDecided === "function") onDecided(decision);
     loadProposals();
     loadStats();
     refreshPendingCount();
@@ -632,31 +692,212 @@ async function decideProposal(id, decision) {
   }
 }
 
-async function submitPersonProposal(event) {
-  event.preventDefault();
-  const name = $("#proposal-name").value.trim();
-  const sex = $("#proposal-sex").value || null;
-  const notes = $("#proposal-notes").value.trim();
-  if (!name) {
-    notify("Un nom est nécessaire pour proposer une personne.", "error");
-    return;
+// ------------------------------------------------------ proposal forms
+
+const relationKinds = {
+  parent_child: [
+    ["biological", "Biologique"],
+    ["adoptive", "Adoptive"],
+    ["step", "Belle-filiation"],
+    ["foster", "Accueil"],
+    ["guardian", "Tutelle"],
+    ["unknown", "Nature inconnue"],
+  ],
+  spousal: [
+    ["marriage", "Mariage"],
+    ["civil_union", "Union civile"],
+    ["partnership", "Partenariat"],
+    ["informal", "Union libre"],
+    ["unknown", "Nature inconnue"],
+  ],
+  sibling: [
+    ["full", "Germains"],
+    ["half", "Demi-frères/sœurs"],
+    ["adoptive", "Adoptive"],
+    ["step", "Belle-fratrie"],
+    ["unknown", "Nature inconnue"],
+  ],
+};
+
+const relationHelp = {
+  parent_child: "La personne A est le parent, la personne B l’enfant.",
+  spousal: "Les personnes A et B sont les deux conjoint·s.",
+  sibling: "Les personnes A et B sont les deux membres de la fratrie.",
+};
+
+function updateRelationKinds() {
+  const family = $("#relation-family").value;
+  const select = $("#relation-kind");
+  const previous = select.value;
+  select.replaceChildren();
+  for (const [value, label] of relationKinds[family]) {
+    select.append(node("option", { value, text: label }));
   }
-  const mutation = {
-    type: "create_person",
+  if (relationKinds[family].some(([value]) => value === previous)) {
+    select.value = previous;
+  }
+  $("#relation-help").textContent = relationHelp[family];
+}
+
+function updateProposalGroup() {
+  const kind = $("#proposal-kind").value;
+  for (const group of document.querySelectorAll("[data-proposal-group]")) {
+    group.hidden = group.dataset.proposalGroup !== kind;
+  }
+}
+
+function updateCustomKinds() {
+  $("#event-custom-wrap").hidden = $("#event-kind").value !== "custom";
+  $("#source-custom-wrap").hidden = $("#source-kind").value !== "custom";
+}
+
+function optionalText(selector) {
+  const value = $(selector).value.trim();
+  return value || null;
+}
+
+function buildRelationshipMutation() {
+  const family = $("#relation-family").value;
+  const left = resolvePersonInput($("#relation-person-a").value, "La personne A");
+  const right = resolvePersonInput($("#relation-person-b").value, "La personne B");
+  if (left === right) {
+    throw new Error("Les deux personnes d’une relation doivent être différentes.");
+  }
+  const roles = {
+    parent_child: ["parent", "child"],
+    spousal: ["spouse", "spouse"],
+    sibling: ["sibling", "sibling"],
+  }[family];
+  return {
+    type: "create_relationship",
     command: {
-      names: [{ value: name, kind: "birth", is_primary: true }],
-      sex,
-      notes: notes || null,
+      kind: { type: family, kind: $("#relation-kind").value },
+      participants: [
+        { person_id: left, role: roles[0] },
+        { person_id: right, role: roles[1] },
+      ],
+      start_date: optionalText("#relation-start"),
+      end_date: optionalText("#relation-end"),
+      notes: optionalText("#relation-notes"),
     },
   };
-  try {
-    const view = await apiSend("/api/proposals", "POST", {
+}
+
+function buildEventMutation() {
+  const selectedKind = $("#event-kind").value;
+  const kind =
+    selectedKind === "custom"
+      ? { custom: $("#event-custom-kind").value.trim() }
+      : selectedKind;
+  if (selectedKind === "custom" && !kind.custom) {
+    throw new Error("Le type d’événement personnalisé est nécessaire.");
+  }
+  const main = resolvePersonInput($("#event-person-1").value, "Le participant principal");
+  const participants = [{ person_id: main, role: $("#event-role-1").value }];
+  const secondText = $("#event-person-2").value.trim();
+  if (secondText) {
+    const second = resolvePersonInput(secondText, "Le second participant");
+    if (second === main) {
+      throw new Error("Un participant ne peut pas apparaître deux fois dans le même événement.");
+    }
+    participants.push({ person_id: second, role: $("#event-role-2").value });
+  }
+  return {
+    type: "create_event",
+    command: {
+      kind,
+      date: optionalText("#event-date"),
+      place: optionalText("#event-place"),
+      participants,
+      description: optionalText("#event-description"),
+    },
+  };
+}
+
+function buildSourceMutation() {
+  const selectedKind = $("#source-kind").value;
+  const kind =
+    selectedKind === "custom"
+      ? { other: $("#source-custom-kind").value.trim() }
+      : selectedKind;
+  if (selectedKind === "custom" && !kind.other) {
+    throw new Error("Le type de source personnalisé est nécessaire.");
+  }
+  const title = $("#source-title").value.trim();
+  if (!title) {
+    throw new Error("Le titre de la source est nécessaire.");
+  }
+  return {
+    type: "create_source",
+    command: {
+      kind,
+      title,
+      archive_reference: optionalText("#source-archive"),
+      repository: optionalText("#source-repository"),
+      description: optionalText("#source-description"),
+      url: optionalText("#source-url"),
+      consultation_notes: optionalText("#source-consultation"),
+    },
+  };
+}
+
+function buildProposal(kind) {
+  if (kind === "person") {
+    const name = $("#proposal-name").value.trim();
+    if (!name) throw new Error("Un nom est nécessaire pour proposer une personne.");
+    return {
+      mutation: {
+        type: "create_person",
+        command: {
+          names: [{ value: name, kind: "birth", is_primary: true }],
+          sex: $("#proposal-sex").value || null,
+          notes: optionalText("#proposal-notes"),
+        },
+      },
+      title: `Personne « ${name} »`,
+    };
+  }
+  if (kind === "relationship") {
+    return {
+      mutation: buildRelationshipMutation(),
+      title: "Relation",
+    };
+  }
+  if (kind === "event") {
+    return {
+      mutation: buildEventMutation(),
+      title: "Événement",
+    };
+  }
+  if (kind === "source") {
+    const mutation = buildSourceMutation();
+    return {
       mutation,
-      rationale: `Personne « ${name} » proposée depuis l'interface web locale.`,
+      title: `Source « ${mutation.command.title} »`,
+    };
+  }
+  throw new Error("Type de proposition inconnu.");
+}
+
+async function submitProposal(event) {
+  event.preventDefault();
+  const kind = $("#proposal-kind").value;
+  try {
+    const proposal = buildProposal(kind);
+    const rationale =
+      $("#proposal-rationale").value.trim() ||
+      `${proposal.title} proposé depuis l’interface web locale.`;
+    const view = await apiSend("/api/proposals", "POST", {
+      mutation: proposal.mutation,
+      rationale,
     });
     notify(`Proposition « ${view.proposal.title} » créée ; elle attend votre confirmation.`);
     $("#proposal-form").reset();
+    updateRelationKinds();
+    updateCustomKinds();
+    updateProposalGroup();
     loadProposals();
+    refreshPendingCount();
   } catch (error) {
     notify(`Proposition impossible : ${error.message}`, "error");
   }
@@ -666,6 +907,194 @@ function updateProposalBadge(count) {
   const badge = $("#proposal-count");
   badge.textContent = String(count);
   badge.hidden = count === 0;
+}
+
+// --------------------------------------------------------------------- chat
+
+function scrollChat() {
+  const log = $("#chat-log");
+  log.scrollTop = log.scrollHeight;
+}
+
+function appendChatMessage(role, text) {
+  const log = $("#chat-log");
+  const empty = log.querySelector(".empty");
+  if (empty) empty.remove();
+  const body = node("div", { class: "chat-body", text });
+  const wrapper = node(
+    "div",
+    { class: `chat-message ${role}` },
+    node("span", { class: "chat-role", text: role === "user" ? "Vous" : "Assistant" }),
+    body
+  );
+  log.append(wrapper);
+  scrollChat();
+  return { wrapper, body };
+}
+
+function setChatBusy(busy) {
+  state.chat.busy = busy;
+  $("#chat-send").disabled = busy;
+  $("#chat-status").textContent = busy ? "Réponse en cours…" : "Prêt.";
+}
+
+function renderChatProposals(proposals) {
+  if (!proposals || proposals.length === 0) return;
+  const box = node("div", { class: "chat-proposals" });
+  box.append(
+    node("p", { class: "muted", text: "Propositions créées par l’assistant, à confirmer :" })
+  );
+  for (const proposal of proposals) {
+    const status = node("div", {
+      class: "muted",
+      text: `${proposal.status} · ${proposal.id}`,
+    });
+    const card = node(
+      "div",
+      { class: "chat-proposal" },
+      node("strong", { text: proposal.title }),
+      status
+    );
+    if (proposal.status === "pending") {
+      card.append(
+        proposalActions({ proposal }, (decision) => {
+          status.textContent = `${decision === "accept" ? "accepted" : "rejected"} · ${proposal.id}`;
+          const actions = card.querySelector(".proposal-actions");
+          if (actions) actions.remove();
+        })
+      );
+    }
+    box.append(card);
+  }
+  $("#chat-log").append(box);
+  scrollChat();
+}
+
+async function streamChat(payload, handlers) {
+  if (!state.writeToken) await acquireWriteToken();
+  if (!state.writeToken) throw new Error("jeton d’écriture indisponible");
+  const response = await fetch("/api/chat", {
+    method: "POST",
+    headers: {
+      Accept: "text/event-stream",
+      "Content-Type": "application/json",
+      "X-Genea-Write": state.writeToken,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    let message = `Erreur HTTP ${response.status}`;
+    try {
+      const error = await response.json();
+      if (error && error.error) message = error.error;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new Error(message);
+  }
+  if (!response.body) throw new Error("flux de réponse indisponible");
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const dispatch = (block) => {
+    let event = "message";
+    const data = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+    }
+    if (data.length === 0) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(data.join("\n"));
+    } catch {
+      parsed = { text: data.join("\n") };
+    }
+    if (typeof handlers[event] === "function") handlers[event](parsed);
+  };
+
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+    let index = buffer.indexOf("\n\n");
+    while (index !== -1) {
+      dispatch(buffer.slice(0, index));
+      buffer = buffer.slice(index + 2);
+      index = buffer.indexOf("\n\n");
+    }
+  }
+  buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n").trim();
+  if (buffer) dispatch(buffer);
+}
+
+async function submitChat(event) {
+  event.preventDefault();
+  const input = $("#chat-input");
+  const message = input.value.trim();
+  if (!message || state.chat.busy) return;
+  input.value = "";
+  appendChatMessage("user", message);
+  const assistant = appendChatMessage("assistant", "");
+  state.chat.streamed = "";
+  setChatBusy(true);
+  try {
+    await streamChat(
+      { message, conversation_id: state.chat.conversationId },
+      {
+        delta: (payload) => {
+          const text = payload.text || "";
+          state.chat.streamed += text;
+          assistant.body.textContent += text;
+          scrollChat();
+        },
+        done: (outcome) => {
+          if (outcome.conversation_id) {
+            state.chat.conversationId = outcome.conversation_id;
+          }
+          if (!state.chat.streamed && outcome.reply) {
+            assistant.body.textContent = outcome.reply;
+          }
+          const proposals = outcome.proposals || [];
+          renderChatProposals(proposals);
+          if (proposals.length > 0) {
+            notify(
+              `${proposals.length} proposition(s) créée(s) ; confirmez-les dans l’onglet Propositions.`,
+              "ok"
+            );
+          }
+          refreshPendingCount();
+          loadStats();
+          if (state.view === "proposals") loadProposals();
+        },
+        error: (payload) => {
+          const text = payload.error || "réponse interrompue";
+          assistant.body.textContent = `Erreur : ${text}`;
+          notify(`Assistant : ${text}`, "error");
+          scrollChat();
+        },
+      }
+    );
+  } catch (error) {
+    assistant.body.textContent = `Erreur : ${error.message}`;
+    notify(`Assistant indisponible : ${error.message}`, "error");
+    scrollChat();
+  } finally {
+    setChatBusy(false);
+  }
+}
+
+function resetChat() {
+  if (state.chat.busy) return;
+  state.chat.conversationId = null;
+  state.chat.streamed = "";
+  $("#chat-log").replaceChildren(
+    node("p", { class: "empty" }, "Posez une question sur vos données ou demandez une proposition.")
+  );
+  $("#chat-status").textContent = "Prêt.";
+  $("#chat-input").focus();
 }
 
 // --------------------------------------------------------------------- audit
@@ -783,9 +1212,26 @@ function connectEvents() {
 
 // --------------------------------------------------------------------- boot
 
+updateRelationKinds();
+updateCustomKinds();
+updateProposalGroup();
+
 loadStats();
 refreshPendingCount();
 loadPeople("");
 connectEvents();
 acquireWriteToken();
-$("#proposal-form").addEventListener("submit", submitPersonProposal);
+
+$("#proposal-form").addEventListener("submit", submitProposal);
+$("#proposal-kind").addEventListener("change", updateProposalGroup);
+$("#relation-family").addEventListener("change", updateRelationKinds);
+$("#event-kind").addEventListener("change", updateCustomKinds);
+$("#source-kind").addEventListener("change", updateCustomKinds);
+$("#chat-form").addEventListener("submit", submitChat);
+$("#chat-reset").addEventListener("click", resetChat);
+$("#chat-input").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    $("#chat-form").requestSubmit();
+  }
+});

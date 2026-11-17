@@ -843,9 +843,12 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
+ "futures",
+ "genea-ai-fake",
  "genea-application",
  "genea-domain",
  "genea-media-local",
+ "genea-orchestrator",
  "genea-storage-api",
  "genea-storage-sqlite",
  "serde",

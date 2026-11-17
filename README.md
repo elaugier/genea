@@ -15,8 +15,8 @@ Ce dépôt contient un MVP fonctionnel, pas une maquette :
   générations ;
 - propositions d'écriture par l'assistant, **jamais appliquées sans
   confirmation humaine** ;
-- interface terminal (Ratatui/Crossterm) et interface web locale en lecture
-  seule avec notifications WebSocket ;
+- interface terminal (Ratatui/Crossterm) et interface web locale avec
+  propositions, assistant en streaming et notifications WebSocket ;
 - export JSON, sauvegarde cohérente, journal d'audit et migrations versionnées ;
 - protocole d'extension JSON-RPC sur stdio, avec un exemple exécutable ;
 - fournisseur de modèle déterministe hors ligne et adaptateur compatible
@@ -46,8 +46,10 @@ cargo run -p genea-cli -- serve
 ```
 
 Le serveur refuse toute adresse non loopback. L'interface web lit l'arbre et
-la chronologie, crée des propositions et décide des propositions en attente
-(ADR 0007) ; aucune mutation n'est jamais appliquée sans confirmation humaine.
+la chronologie, crée des propositions (personne, relation, événement, source)
+et décide des propositions en attente (ADR 0007) ; l'onglet Assistant converse
+avec le fournisseur configuré et affiche la réponse en streaming (ADR 0008).
+Aucune mutation n'est jamais appliquée sans confirmation humaine.
 
 ### Conversation avec le fournisseur factice
 
@@ -115,6 +117,22 @@ Commandes explicites (aucune IA requise) :
 
 Le texte libre est envoyé au fournisseur configuré. Ses écritures ne sont
 jamais appliquées directement : elles deviennent des propositions.
+
+## Interface web
+
+L'interface web reprend les lectures de la TUI et ajoute :
+
+- un formulaire de proposition pour les personnes, relations, événements et
+  sources ; les dates sont saisies librement (`1900`, `12/05/1900`,
+  `vers 1900`, `entre 1900 et 1910`, …) et validées par le domaine ;
+- un onglet Assistant qui envoie un message au fournisseur configuré et
+  affiche la réponse en streaming (server-sent events) ;
+- une liste des propositions avec acceptation ou rejet explicite.
+
+Les écritures du navigateur et de l'assistant restent des propositions. Le
+serveur exige le jeton local `X-Genea-Write`, servi uniquement sur la boucle
+locale, pour toute route mutante (proposition, décision, chat). Voir
+[`docs/security.md`](docs/security.md) et l'[ADR 0008](docs/adr/0008-web-streaming-chat.md).
 
 ## Configuration
 
@@ -222,7 +240,7 @@ ni d'une interface. Voir [`docs/architecture.md`](docs/architecture.md) et
 | [`docs/providers.md`](docs/providers.md) | fournisseur `fake`, `llama-server`, Ollama, capacités |
 | [`docs/extension-protocol.md`](docs/extension-protocol.md) | manifestes, permissions, JSON-RPC stdio |
 | [`docs/security.md`](docs/security.md) | modèle de menace, web local, secrets, extensions |
-| [`docs/adr/`](docs/adr/) | décisions d'architecture (0001 à 0007) |
+| [`docs/adr/`](docs/adr/) | décisions d'architecture (0001 à 0008) |
 
 ## Données et sauvegarde
 
@@ -337,17 +355,19 @@ OS hôte. Deux images sont fournies dans `docker/` :
 
 ## Limites factuelles du MVP
 
-- L'interface web peut créer des propositions et décider des propositions en
-  attente (ADR 0007), jamais appliquer une mutation directement : toute
-  écriture reste soumise à confirmation humaine. Les formulaires restent
-  limités à la création de personnes ; les autres propositions viennent de
-  l'assistant, du terminal ou de la CLI. Les médias ne sont pas encore
-  téléversés depuis l'interface web.
+- L'interface web peut créer des propositions (personne, relation, événement,
+  source) et décider des propositions en attente (ADR 0007), jamais appliquer
+  une mutation directement : toute écriture reste soumise à confirmation
+  humaine. Les assertions ne sont pas encore proposables depuis le web. Les
+  médias ne sont pas téléversés depuis l'interface web : les octets seraient
+  une écriture directe et demandent une zone de dépôt auditée.
 - L'orchestrateur consomme le streaming des fournisseurs qui le déclarent
   (`ai.streaming`) : les tours de conversation passent par `stream`, les
-  deltas sont exposés via `Orchestrator::chat_streaming` et `genea ai chat`
-  affiche la réponse progressivement. La TUI et l'interface web affichent
-  toujours la réponse complète une fois le tour terminé.
+  deltas sont exposés via `Orchestrator::chat_streaming`. La CLI et l'onglet
+  Assistant du web affichent la réponse progressivement ; la TUI affiche la
+  réponse complète une fois le tour terminé. L'onglet web garde la
+  conversation courante en mémoire : recharger la page perd le fil affiché,
+  même si les messages restent en base.
 - Il n'y a pas de moteur GGUF intégré : un modèle local doit être servi par
   `llama-server`, Ollama ou un service compatible.
 - L'import GEDCOM couvre un sous-ensemble (voir « Import GEDCOM ») ; l'export

@@ -9,8 +9,10 @@ description = "Embedded local HTTP visualisation server for genea"
 [dependencies]
 axum.workspace = true
 chrono.workspace = true
+futures.workspace = true
 genea-application = { path = "../genea-application" }
 genea-domain = { path = "../genea-domain" }
+genea-orchestrator = { path = "../genea-orchestrator" }
 genea-storage-api = { path = "../genea-storage-api" }
 serde.workspace = true
 serde_json.workspace = true
@@ -20,6 +22,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+genea-ai-fake = { path = "../genea-ai-fake" }
 genea-media-local = { path = "../genea-media-local" }
 genea-storage-sqlite = { path = "../genea-storage-sqlite" }
 tempfile.workspace = true

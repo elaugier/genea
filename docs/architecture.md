@@ -113,8 +113,10 @@ Orchestrator::chat_streaming
 
 L'orchestrateur choisit `ModelProvider::stream` quand la capacité `streaming`
 est déclarée, et retombe sur `generate` sinon. Les appels d'outils fragmentés
-sont réassemblés avant exécution. La CLI affiche les deltas progressivement ;
-la TUI et l'interface web affichent la réponse finale une fois le tour terminé.
+sont réassemblés avant exécution. La CLI et l'interface web affichent les
+deltas progressivement ; la TUI affiche la réponse finale une fois le tour
+terminé. Le web relaie les deltas en server-sent events depuis
+`POST /api/chat`.
 
 ## Workspace
 
@@ -131,7 +133,7 @@ la TUI et l'interface web affichent la réponse finale une fois le tour terminé
 | `genea-orchestrator` | boucle de chat, registre d'outils, propositions |
 | `genea-extensions` | manifestes, permissions, décision de confiance, hôte stdio |
 | `genea-tui` | interface Ratatui/Crossterm |
-| `genea-web` | Axum, assets embarqués, API JSON, WebSocket, protections locales |
+| `genea-web` | Axum, assets embarqués, API JSON, WebSocket, chat SSE, protections locales |
 | `genea-cli` | binaire `genea`, chargement de configuration, commandes |
 | `tests/e2e` | parcours complet : démo, chat, proposition, export, média, sauvegarde |
 | `extensions/examples/lifespan` | extension d'exemple et ses tests |
@@ -224,13 +226,15 @@ sont documentés dans le [`README`](../README.md#import-gedcom).
 - vérifie l'en-tête `Host` et, s'il est présent, l'en-tête `Origin` ;
 - ajoute CSP, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
   `Referrer-Policy: no-referrer` et `Cache-Control: no-store` ;
-- expose des routes de lecture et trois routes d'écriture médiées par le
-  circuit de propositions ; aucune route n'applique une mutation directement ;
+- expose des routes de lecture et des routes d'écriture médiées par le circuit
+  de propositions ; aucune route n'applique une mutation directement ;
 - exige l'en-tête `X-Genea-Write` sur les routes mutantes, avec un jeton
   aléatoire par instance servi par `GET /api/write-token` et comparé en temps
   constant ;
 - diffuse les changements via `/api/events` (WebSocket) à partir du `UiBus`
-  applicatif.
+  applicatif ;
+- relaie la conversation en server-sent events depuis `POST /api/chat`, quand
+  un orchestrateur est fourni au routeur.
 
 Routes de lecture : `/`, `/app.js`, `/app.css`, `/api/health`, `/api/stats`,
 `/api/people`, `/api/people/{id}`, `/api/people/{id}/tree`, `/api/timeline`,
@@ -239,9 +243,18 @@ Routes de lecture : `/`, `/app.js`, `/app.css`, `/api/health`, `/api/stats`,
 
 Routes d'écriture : `POST /api/proposals` (création d'une proposition, acteur
 `web:browser`), `POST /api/proposals/{id}/accept` et
-`POST /api/proposals/{id}/reject` (décision humaine, acteur `user`). Le détail
-du modèle de menace et du jeton est dans [`security.md`](security.md) et
-l'[ADR 0007](adr/0007-web-proposals-write-token.md).
+`POST /api/proposals/{id}/reject` (décision humaine, acteur `user`), et
+`POST /api/chat` (tour de conversation, acteur `ai:<provider>` pour les
+propositions). `POST /api/proposals` accepte la forme stricte
+`ProposedMutation` et une forme de formulaire où `start_date`, `end_date`,
+`date` et `place` sont des chaînes ; le serveur les convertit avec
+`GenealogicalDate::parse` et `Place::new` avant d'enregistrer la proposition.
+
+Le chat ne diffuse que du texte et un résultat final JSON ; les écritures du
+modèle traversent le registre d'outils et deviennent des propositions, jamais
+des mutations. Le détail du modèle de menace et du jeton est dans
+[`security.md`](security.md), l'[ADR 0007](adr/0007-web-proposals-write-token.md)
+et l'[ADR 0008](adr/0008-web-streaming-chat.md).
 
 ## Frontière d'extension
 
@@ -272,3 +285,5 @@ Détails : [`extension-protocol.md`](extension-protocol.md).
   propositions et décisions.
 - [ADR 0007](adr/0007-web-proposals-write-token.md) : propositions et
   décisions depuis le navigateur, avec jeton d'écriture local.
+- [ADR 0008](adr/0008-web-streaming-chat.md) : assistant conversationnel dans
+  le web, réponse en server-sent events et écritures toujours proposées.

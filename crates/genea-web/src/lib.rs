@@ -1,31 +1,40 @@
-//! Embedded, loopback-only visualisation and proposal server.
+//! Embedded, loopback-only visualisation, chat and proposal server.
 //!
 //! The web interface renders the same application state as the TUI and
-//! receives change notifications over a WebSocket. Mutations are never
-//! applied from a browser: the web can only *create* proposals and *decide*
-//! them, mirroring the confirmation circuit of the terminal. Every writing
-//! request requires the per-process token served by `/api/write-token`; every
-//! request (read or write) is checked for a loopback `Host` and, when
-//! present, a loopback `Origin`. See ADR 0007.
+//! receives change notifications over a WebSocket. Chat turns stream over
+//! server-sent events; the model may only create proposals. Mutations are
+//! never applied from a browser: the web can only *create* proposals and
+//! *decide* them, mirroring the confirmation circuit of the terminal. Every
+//! writing request requires the per-process token served by `/api/write-token`;
+//! every request (read or write) is checked for a loopback `Host` and, when
+//! present, a loopback `Origin`. See ADR 0007 and ADR 0008.
 
 #![forbid(unsafe_code)]
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::stream;
 use genea_application::{
-    Actor, Application, ApplicationError, PersonSummary, ProposalView, ProposedMutation,
+    Actor, Application, ApplicationError, NewEvent, NewRelationship, PersonSummary, ProposalView,
+    ProposedMutation,
 };
-use genea_domain::{EntityKind, MediaId, PersonId};
+use genea_domain::{
+    EntityKind, EventKind, EventParticipant, GenealogicalDate, MediaId, PersonId, Place,
+    RelationshipKind, RelationshipParticipant,
+};
+use genea_orchestrator::{ChatOutcome, Orchestrator};
 use genea_storage_api::{Page, PageRequest, PersonFilter, ProposalStatus, SearchHit, StoreStats};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
@@ -51,28 +60,41 @@ type SharedApp = Arc<Application>;
 /// Processor-wide state shared by all handlers.
 struct WebState {
     application: SharedApp,
+    /// Present when the embedder wired a model provider. The chat route then
+    /// streams one conversation turn and records proposals, never mutations.
+    orchestrator: Option<Arc<Orchestrator>>,
     /// Random token regenerated on every `router` call, i.e. every process.
     write_token: String,
 }
 
-fn web_state(application: SharedApp) -> Arc<WebState> {
+fn web_state(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>) -> Arc<WebState> {
     Arc::new(WebState {
         application,
+        orchestrator,
         write_token: Uuid::new_v4().simple().to_string(),
     })
 }
 
-/// Builds the HTTP router. Exposed separately so tests and embedders can serve
-/// it with their own listener while keeping the security middleware. A fresh
-/// write token is generated for every router instance.
+/// Builds the HTTP router without a model provider. The assistant route
+/// answers `503`; every other route is available.
 pub fn router(application: SharedApp) -> Router {
-    let state = web_state(application);
+    build_router(application, None)
+}
+
+/// Builds the HTTP router with streaming chat backed by `orchestrator`.
+pub fn router_with_chat(application: SharedApp, orchestrator: Arc<Orchestrator>) -> Router {
+    build_router(application, Some(orchestrator))
+}
+
+fn build_router(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>) -> Router {
+    let state = web_state(application, orchestrator);
     // Writing routes refuse requests without the per-process token before any
     // body is read, so no attacker-controlled payload is even parsed.
     let writes = Router::new()
         .route("/api/proposals", post(create_proposal))
         .route("/api/proposals/{id}/accept", post(accept_proposal))
         .route("/api/proposals/{id}/reject", post(reject_proposal))
+        .route("/api/chat", post(chat))
         .layer(middleware::from_fn_with_state(state.clone(), write_guard));
     Router::new()
         .route("/", get(index))
@@ -102,13 +124,26 @@ pub fn router(application: SharedApp) -> Router {
 /// a LAN interface is not supported in this MVP and would bypass the host
 /// protections below.
 pub async fn serve(application: SharedApp, address: SocketAddr) -> Result<(), WebError> {
+    serve_router(router(application), address).await
+}
+
+/// Like [`serve`], with streaming chat.
+pub async fn serve_with_chat(
+    application: SharedApp,
+    orchestrator: Arc<Orchestrator>,
+    address: SocketAddr,
+) -> Result<(), WebError> {
+    serve_router(router_with_chat(application, orchestrator), address).await
+}
+
+async fn serve_router(router: Router, address: SocketAddr) -> Result<(), WebError> {
     if !address.ip().is_loopback() {
         return Err(WebError::NonLoopback(address));
     }
     let listener = TcpListener::bind(address).await?;
     let local = listener.local_addr()?;
     info!(address = %local, "embedded web server listening on loopback");
-    axum::serve(listener, router(application)).await?;
+    axum::serve(listener, router).await?;
     Ok(())
 }
 
@@ -474,6 +509,79 @@ async fn push_events(mut socket: axum::extract::ws::WebSocket, application: Shar
     debug!("web UI change-notification stream closed");
 }
 
+// ------------------------------------------------------------------- chat
+
+#[derive(Debug, Deserialize)]
+struct ChatRequest {
+    message: String,
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+/// A server-sent event payload. Deltas arrive while the provider streams, then
+/// exactly one terminal event closes the turn.
+enum ChatEvent {
+    Delta(String),
+    Done(ChatOutcome),
+    Error(String),
+}
+
+impl ChatEvent {
+    fn into_sse(self) -> Event {
+        match self {
+            Self::Delta(text) => Event::default()
+                .event("delta")
+                .data(json!({ "text": text }).to_string()),
+            Self::Done(outcome) => Event::default()
+                .event("done")
+                .data(serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_owned())),
+            Self::Error(message) => Event::default()
+                .event("error")
+                .data(json!({ "error": message }).to_string()),
+        }
+    }
+}
+
+/// Streams one assistant turn. The request is token-guarded like every other
+/// write; the model may only create proposals, never mutate the store.
+async fn chat(
+    State(web): State<Arc<WebState>>,
+    Json(request): Json<ChatRequest>,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let orchestrator = web
+        .orchestrator
+        .clone()
+        .ok_or_else(|| ApiError::unavailable("assistant non configuré"))?;
+    if request.message.trim().is_empty() {
+        return Err(ApiError::bad_request("le message ne doit pas être vide"));
+    }
+
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<ChatEvent>();
+    let message = request.message;
+    let conversation_id = request.conversation_id;
+    tokio::spawn(async move {
+        let delta_sender = sender.clone();
+        let outcome = orchestrator
+            .chat_streaming(conversation_id.as_deref(), &message, &|delta: &str| {
+                let _ = delta_sender.send(ChatEvent::Delta(delta.to_owned()));
+            })
+            .await;
+        let terminal = match outcome {
+            Ok(outcome) => ChatEvent::Done(outcome),
+            Err(error) => ChatEvent::Error(error.to_string()),
+        };
+        let _ = sender.send(terminal);
+    });
+
+    let events = stream::unfold(receiver, |mut receiver| async move {
+        receiver
+            .recv()
+            .await
+            .map(|event| (Ok::<_, Infallible>(event.into_sse()), receiver))
+    });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
 // ------------------------------------------------------------------ writes
 
 /// Constant-time comparison; the token is local, but cheap to do right.
@@ -517,7 +625,9 @@ fn token_is_valid(headers: &HeaderMap, web: &WebState) -> bool {
 
 #[derive(Debug, Deserialize)]
 struct ProposalRequest {
-    mutation: ProposedMutation,
+    /// Either a domain `ProposedMutation` or a browser form mutation whose
+    /// dates are still human-entered strings.
+    mutation: Value,
     #[serde(default)]
     rationale: Option<String>,
 }
@@ -528,6 +638,7 @@ async fn create_proposal(
     State(web): State<Arc<WebState>>,
     Json(request): Json<ProposalRequest>,
 ) -> Result<(StatusCode, Json<ProposalView>), ApiError> {
+    let mutation = parse_proposal_mutation(request.mutation)?;
     let proposer = Actor::new("web:browser");
     let rationale = request
         .rationale
@@ -535,7 +646,7 @@ async fn create_proposal(
         .unwrap_or_else(|| "Proposition créée depuis l'interface web locale.".to_owned());
     let proposal = web
         .application
-        .propose(request.mutation, None, rationale, &proposer)
+        .propose(mutation, None, rationale, &proposer)
         .await?;
     let view = web
         .application
@@ -543,6 +654,100 @@ async fn create_proposal(
         .await?
         .ok_or_else(|| ApiError::not_found("proposition", &proposal.id))?;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Browser forms send dates as free text (`vers 1900`, `entre 1900 et 1910`,
+/// …). The domain parser is the single source of truth, so the web layer only
+/// accepts this relaxed shape as a fallback when the strict mutation fails.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", content = "command", rename_all = "snake_case")]
+enum WebMutation {
+    CreateRelationship(WebRelationship),
+    CreateEvent(WebEvent),
+}
+
+#[derive(Debug, Deserialize)]
+struct WebRelationship {
+    kind: RelationshipKind,
+    participants: Vec<RelationshipParticipant>,
+    #[serde(default)]
+    start_date: Option<String>,
+    #[serde(default)]
+    end_date: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebEvent {
+    kind: EventKind,
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    place: Option<String>,
+    #[serde(default)]
+    participants: Vec<EventParticipant>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+impl WebMutation {
+    fn into_domain(self) -> Result<ProposedMutation, genea_domain::DomainError> {
+        Ok(match self {
+            Self::CreateRelationship(command) => {
+                ProposedMutation::CreateRelationship(NewRelationship {
+                    kind: command.kind,
+                    participants: command.participants,
+                    start_date: parse_web_date(command.start_date.as_deref())?,
+                    end_date: parse_web_date(command.end_date.as_deref())?,
+                    notes: normalize_web_text(command.notes),
+                })
+            }
+            Self::CreateEvent(command) => ProposedMutation::CreateEvent(NewEvent {
+                kind: command.kind,
+                date: parse_web_date(command.date.as_deref())?,
+                place: command
+                    .place
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|place| !place.is_empty())
+                    .map(Place::new)
+                    .transpose()?,
+                participants: command.participants,
+                description: normalize_web_text(command.description),
+            }),
+        })
+    }
+}
+
+fn parse_proposal_mutation(value: Value) -> Result<ProposedMutation, ApiError> {
+    match serde_json::from_value::<ProposedMutation>(value.clone()) {
+        Ok(mutation) => Ok(mutation),
+        Err(strict_error) => match serde_json::from_value::<WebMutation>(value) {
+            Ok(mutation) => mutation
+                .into_domain()
+                .map_err(|error| ApiError::bad_request(error.user_message())),
+            Err(_) => Err(ApiError::bad_request(format!(
+                "mutation invalide : {strict_error}"
+            ))),
+        },
+    }
+}
+
+fn parse_web_date(
+    value: Option<&str>,
+) -> Result<Option<GenealogicalDate>, genea_domain::DomainError> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(GenealogicalDate::parse)
+        .transpose()
+}
+
+fn normalize_web_text(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 async fn accept_proposal(
@@ -595,6 +800,13 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: format!("{kind} introuvable : {id}"),
+        }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
         }
     }
 }

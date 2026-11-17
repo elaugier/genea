@@ -344,7 +344,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .parse()
                 .with_context(|| format!("adresse web invalide : {address}"))?;
             println!("Interface web locale : http://{address}");
-            genea_web::serve(runtime.application, address)
+            genea_web::serve_with_chat(runtime.application, runtime.orchestrator, address)
                 .await
                 .context("serveur web")
         }
