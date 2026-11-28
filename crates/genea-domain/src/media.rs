@@ -114,6 +114,13 @@ pub struct Media {
     pub byte_size: u64,
     pub caption: Option<String>,
     pub metadata: Metadata,
+    /// Logical deletion timestamp. Archived entities are hidden from normal
+    /// application views but remain recoverable and auditable.
+    #[serde(default)]
+    pub archived_at: Option<DateTime<Utc>>,
+    /// Human-readable reason captured when the entity was archived.
+    #[serde(default)]
+    pub archive_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub revision: u32,
@@ -142,6 +149,8 @@ impl Media {
             byte_size,
             caption,
             metadata: Metadata::new(),
+            archived_at: None,
+            archive_reason: None,
             created_at: now,
             updated_at: now,
             revision: 1,
@@ -185,6 +194,7 @@ impl Media {
             ));
         }
         validate_optional_text("media caption", self.caption.as_deref())?;
+        validate_optional_text("archive reason", self.archive_reason.as_deref())?;
         validate_metadata(&self.metadata)
     }
 

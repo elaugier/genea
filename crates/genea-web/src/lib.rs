@@ -27,11 +27,11 @@ use axum::{Json, Router};
 use futures::stream;
 use genea_application::{
     Actor, Application, ApplicationError, NewEvent, NewRelationship, PersonSummary, ProposalView,
-    ProposedMutation, StagedMedia,
+    ProposedMutation, StagedMedia, UpdateEvent, UpdateRelationship,
 };
 use genea_domain::{
-    EntityKind, EventKind, EventParticipant, GenealogicalDate, MediaId, MediaKind, MediaTarget,
-    PersonId, Place, RelationshipKind, RelationshipParticipant,
+    EntityKind, EventId, EventKind, EventParticipant, GenealogicalDate, MediaId, MediaKind,
+    MediaTarget, PersonId, Place, RelationshipId, RelationshipKind, RelationshipParticipant,
 };
 use genea_orchestrator::{ChatOutcome, Orchestrator};
 use genea_storage_api::{Page, PageRequest, PersonFilter, ProposalStatus, SearchHit, StoreStats};
@@ -136,6 +136,7 @@ fn build_router(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>)
         .route("/api/timeline", get(timeline))
         .route("/api/sources", get(sources))
         .route("/api/proposals", get(proposals))
+        .route("/api/trash", get(trash))
         .route("/api/conversations", get(conversations))
         .route("/api/conversations/{id}", get(conversation_detail))
         .route("/api/write-token", get(write_token))
@@ -398,6 +399,18 @@ async fn sources(
     let application = &web.application;
     let page = PageRequest::new(query.limit.unwrap_or(200), query.offset.unwrap_or(0));
     Ok(Json(application.repository().list_sources(page).await?))
+}
+
+async fn trash(
+    State(web): State<Arc<WebState>>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Page<genea_storage_api::ArchivedEntity>>, ApiError> {
+    let application = &web.application;
+    let page = PageRequest::new(
+        query.limit.unwrap_or(200).clamp(1, 500),
+        query.offset.unwrap_or(0),
+    );
+    Ok(Json(application.list_archived(page).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -679,10 +692,22 @@ fn media_kind_from_query(value: Option<&str>) -> Result<MediaKind, ApiError> {
 async fn ensure_media_target_exists(web: &WebState, target: &MediaTarget) -> Result<(), ApiError> {
     let repository = web.application.repository();
     let exists = match target {
-        MediaTarget::Person(id) => repository.get_person(id).await?.is_some(),
-        MediaTarget::Event(id) => repository.get_event(id).await?.is_some(),
-        MediaTarget::Source(id) => repository.get_source(id).await?.is_some(),
-        MediaTarget::Assertion(id) => repository.get_assertion(id).await?.is_some(),
+        MediaTarget::Person(id) => repository
+            .get_person(id)
+            .await?
+            .is_some_and(|person| person.archived_at.is_none()),
+        MediaTarget::Event(id) => repository
+            .get_event(id)
+            .await?
+            .is_some_and(|event| event.archived_at.is_none()),
+        MediaTarget::Source(id) => repository
+            .get_source(id)
+            .await?
+            .is_some_and(|source| source.archived_at.is_none()),
+        MediaTarget::Assertion(id) => repository
+            .get_assertion(id)
+            .await?
+            .is_some_and(|assertion| assertion.archived_at.is_none()),
     };
     if exists {
         Ok(())
@@ -913,6 +938,22 @@ async fn create_proposal(
 enum WebMutation {
     CreateRelationship(WebRelationship),
     CreateEvent(WebEvent),
+    UpdateRelationship(WebUpdateRelationship),
+    UpdateEvent(WebUpdateEvent),
+}
+
+#[derive(Debug, Deserialize)]
+struct WebUpdateRelationship {
+    id: RelationshipId,
+    expected_revision: u32,
+    changes: WebRelationship,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebUpdateEvent {
+    id: EventId,
+    expected_revision: u32,
+    changes: WebEvent,
 }
 
 #[derive(Debug, Deserialize)]
@@ -964,6 +1005,37 @@ impl WebMutation {
                     .transpose()?,
                 participants: command.participants,
                 description: normalize_web_text(command.description),
+            }),
+            Self::UpdateRelationship(command) => {
+                ProposedMutation::UpdateRelationship(UpdateRelationship {
+                    id: command.id,
+                    expected_revision: command.expected_revision,
+                    changes: NewRelationship {
+                        kind: command.changes.kind,
+                        participants: command.changes.participants,
+                        start_date: parse_web_date(command.changes.start_date.as_deref())?,
+                        end_date: parse_web_date(command.changes.end_date.as_deref())?,
+                        notes: normalize_web_text(command.changes.notes),
+                    },
+                })
+            }
+            Self::UpdateEvent(command) => ProposedMutation::UpdateEvent(UpdateEvent {
+                id: command.id,
+                expected_revision: command.expected_revision,
+                changes: NewEvent {
+                    kind: command.changes.kind,
+                    date: parse_web_date(command.changes.date.as_deref())?,
+                    place: command
+                        .changes
+                        .place
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|place| !place.is_empty())
+                        .map(Place::new)
+                        .transpose()?,
+                    participants: command.changes.participants,
+                    description: normalize_web_text(command.changes.description),
+                },
             }),
         })
     }

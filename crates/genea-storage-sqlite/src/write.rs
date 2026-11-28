@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use genea_domain::{
     Assertion, Event, Media, MediaTarget, Person, Relationship, Source, SubjectRef,
 };
@@ -13,37 +14,55 @@ pub fn apply(transaction: &Transaction<'_>, operation: &WriteOp) -> Result<()> {
             person,
             expected_revision,
         } => update_person(transaction, person, *expected_revision),
-        WriteOp::DeletePerson(id) => delete_entity(transaction, "people", id.as_str(), "person"),
+        WriteOp::DeletePerson {
+            id,
+            expected_revision,
+        } => delete_person(transaction, id.as_str(), *expected_revision),
         WriteOp::InsertEvent(event) => insert_event(transaction, event),
         WriteOp::UpdateEvent {
             event,
             expected_revision,
         } => update_event(transaction, event, *expected_revision),
-        WriteOp::DeleteEvent(id) => delete_entity(transaction, "events", id.as_str(), "event"),
+        WriteOp::DeleteEvent {
+            id,
+            expected_revision,
+        } => delete_event(transaction, id.as_str(), *expected_revision),
         WriteOp::InsertRelationship(relationship) => insert_relationship(transaction, relationship),
         WriteOp::UpdateRelationship {
             relationship,
             expected_revision,
         } => update_relationship(transaction, relationship, *expected_revision),
-        WriteOp::DeleteRelationship(id) => {
-            delete_entity(transaction, "relationships", id.as_str(), "relationship")
-        }
+        WriteOp::DeleteRelationship {
+            id,
+            expected_revision,
+        } => delete_relationship(transaction, id.as_str(), *expected_revision),
         WriteOp::InsertSource(source) => insert_source(transaction, source),
         WriteOp::UpdateSource {
             source,
             expected_revision,
         } => update_source(transaction, source, *expected_revision),
-        WriteOp::DeleteSource(id) => delete_entity(transaction, "sources", id.as_str(), "source"),
+        WriteOp::DeleteSource {
+            id,
+            expected_revision,
+        } => delete_source(transaction, id.as_str(), *expected_revision),
         WriteOp::InsertAssertion(assertion) => insert_assertion(transaction, assertion),
         WriteOp::UpdateAssertion {
             assertion,
             expected_revision,
         } => update_assertion(transaction, assertion, *expected_revision),
-        WriteOp::DeleteAssertion(id) => {
-            delete_entity(transaction, "assertions", id.as_str(), "assertion")
-        }
+        WriteOp::DeleteAssertion {
+            id,
+            expected_revision,
+        } => delete_assertion(transaction, id.as_str(), *expected_revision),
         WriteOp::InsertMedia(media) => insert_media(transaction, media),
-        WriteOp::DeleteMedia(id) => delete_entity(transaction, "media", id.as_str(), "media"),
+        WriteOp::UpdateMedia {
+            media,
+            expected_revision,
+        } => update_media(transaction, media, *expected_revision),
+        WriteOp::DeleteMedia {
+            id,
+            expected_revision,
+        } => delete_media(transaction, id.as_str(), *expected_revision),
         WriteOp::LinkMedia { media_id, target } => {
             ensure_exists(transaction, "media", media_id.as_str(), "media")?;
             ensure_target_exists(transaction, target)?;
@@ -77,8 +96,8 @@ fn insert_person(transaction: &Transaction<'_>, person: &Person) -> Result<()> {
     transaction
         .execute(
             "INSERT INTO people(id, primary_name, search_text, sex, payload,
-                                created_at, updated_at, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                created_at, updated_at, revision, archived_at, archive_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 person.id.as_str(),
                 person.display_name(),
@@ -88,6 +107,8 @@ fn insert_person(transaction: &Transaction<'_>, person: &Person) -> Result<()> {
                 time_text(person.created_at),
                 time_text(person.updated_at),
                 person.revision,
+                optional_time_text(person.archived_at.as_ref()),
+                person.archive_reason.as_deref(),
             ],
         )
         .map_err(db_error)?;
@@ -106,8 +127,8 @@ fn update_person(
     let changed = transaction
         .execute(
             "UPDATE people SET primary_name = ?2, search_text = ?3, sex = ?4, payload = ?5,
-                               updated_at = ?6, revision = ?7
-             WHERE id = ?1 AND revision = ?8",
+                               updated_at = ?6, revision = ?7, archived_at = ?8, archive_reason = ?9
+             WHERE id = ?1 AND revision = ?10",
             params![
                 person.id.as_str(),
                 person.display_name(),
@@ -116,6 +137,8 @@ fn update_person(
                 payload(person)?,
                 time_text(person.updated_at),
                 person.revision,
+                optional_time_text(person.archived_at.as_ref()),
+                person.archive_reason.as_deref(),
                 expected_revision,
             ],
         )
@@ -159,8 +182,8 @@ fn insert_event(transaction: &Transaction<'_>, event: &Event) -> Result<()> {
     transaction
         .execute(
             "INSERT INTO events(id, kind, date_sort, place_text, search_text, payload,
-                                created_at, updated_at, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                created_at, updated_at, revision, archived_at, archive_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 event.id.as_str(),
                 event.kind.code(),
@@ -174,6 +197,8 @@ fn insert_event(transaction: &Transaction<'_>, event: &Event) -> Result<()> {
                 time_text(event.created_at),
                 time_text(event.updated_at),
                 event.revision,
+                optional_time_text(event.archived_at.as_ref()),
+                event.archive_reason.as_deref(),
             ],
         )
         .map_err(db_error)?;
@@ -192,8 +217,9 @@ fn update_event(
     let changed = transaction
         .execute(
             "UPDATE events SET kind = ?2, date_sort = ?3, place_text = ?4, search_text = ?5,
-                               payload = ?6, updated_at = ?7, revision = ?8
-             WHERE id = ?1 AND revision = ?9",
+                               payload = ?6, updated_at = ?7, revision = ?8,
+                               archived_at = ?9, archive_reason = ?10
+             WHERE id = ?1 AND revision = ?11",
             params![
                 event.id.as_str(),
                 event.kind.code(),
@@ -206,6 +232,8 @@ fn update_event(
                 payload(event)?,
                 time_text(event.updated_at),
                 event.revision,
+                optional_time_text(event.archived_at.as_ref()),
+                event.archive_reason.as_deref(),
                 expected_revision,
             ],
         )
@@ -245,8 +273,9 @@ fn insert_relationship(transaction: &Transaction<'_>, relationship: &Relationshi
         .map_err(|error| StorageError::invalid(error.to_string()))?;
     transaction
         .execute(
-            "INSERT INTO relationships(id, kind, search_text, payload, created_at, updated_at, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO relationships(id, kind, search_text, payload, created_at, updated_at, revision,
+                                      archived_at, archive_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 relationship.id.as_str(),
                 relationship.kind.code(),
@@ -255,6 +284,8 @@ fn insert_relationship(transaction: &Transaction<'_>, relationship: &Relationshi
                 time_text(relationship.created_at),
                 time_text(relationship.updated_at),
                 relationship.revision,
+                optional_time_text(relationship.archived_at.as_ref()),
+                relationship.archive_reason.as_deref(),
             ],
         )
         .map_err(db_error)?;
@@ -273,8 +304,9 @@ fn update_relationship(
     let changed = transaction
         .execute(
             "UPDATE relationships SET kind = ?2, search_text = ?3, payload = ?4,
-                                      updated_at = ?5, revision = ?6
-             WHERE id = ?1 AND revision = ?7",
+                                      updated_at = ?5, revision = ?6,
+                                      archived_at = ?7, archive_reason = ?8
+             WHERE id = ?1 AND revision = ?9",
             params![
                 relationship.id.as_str(),
                 relationship.kind.code(),
@@ -282,6 +314,8 @@ fn update_relationship(
                 payload(relationship)?,
                 time_text(relationship.updated_at),
                 relationship.revision,
+                optional_time_text(relationship.archived_at.as_ref()),
+                relationship.archive_reason.as_deref(),
                 expected_revision,
             ],
         )
@@ -329,8 +363,9 @@ fn insert_source(transaction: &Transaction<'_>, source: &Source) -> Result<()> {
         .map_err(|error| StorageError::invalid(error.to_string()))?;
     transaction
         .execute(
-            "INSERT INTO sources(id, kind, title, search_text, payload, created_at, updated_at, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO sources(id, kind, title, search_text, payload, created_at, updated_at, revision,
+                                archived_at, archive_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 source.id.as_str(),
                 source.kind.code(),
@@ -340,6 +375,8 @@ fn insert_source(transaction: &Transaction<'_>, source: &Source) -> Result<()> {
                 time_text(source.created_at),
                 time_text(source.updated_at),
                 source.revision,
+                optional_time_text(source.archived_at.as_ref()),
+                source.archive_reason.as_deref(),
             ],
         )
         .map_err(db_error)?;
@@ -358,8 +395,8 @@ fn update_source(
     let changed = transaction
         .execute(
             "UPDATE sources SET kind = ?2, title = ?3, search_text = ?4, payload = ?5,
-                                updated_at = ?6, revision = ?7
-             WHERE id = ?1 AND revision = ?8",
+                                updated_at = ?6, revision = ?7, archived_at = ?8, archive_reason = ?9
+             WHERE id = ?1 AND revision = ?10",
             params![
                 source.id.as_str(),
                 source.kind.code(),
@@ -368,6 +405,8 @@ fn update_source(
                 payload(source)?,
                 time_text(source.updated_at),
                 source.revision,
+                optional_time_text(source.archived_at.as_ref()),
+                source.archive_reason.as_deref(),
                 expected_revision,
             ],
         )
@@ -386,8 +425,9 @@ fn insert_assertion(transaction: &Transaction<'_>, assertion: &Assertion) -> Res
     transaction
         .execute(
             "INSERT INTO assertions(id, subject_kind, subject_id, status, search_text,
-                                    payload, created_at, updated_at, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    payload, created_at, updated_at, revision,
+                                    archived_at, archive_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 assertion.id.as_str(),
                 assertion.subject.kind(),
@@ -398,6 +438,8 @@ fn insert_assertion(transaction: &Transaction<'_>, assertion: &Assertion) -> Res
                 time_text(assertion.created_at),
                 time_text(assertion.updated_at),
                 assertion.revision,
+                optional_time_text(assertion.archived_at.as_ref()),
+                assertion.archive_reason.as_deref(),
             ],
         )
         .map_err(db_error)?;
@@ -417,8 +459,9 @@ fn update_assertion(
     let changed = transaction
         .execute(
             "UPDATE assertions SET subject_kind = ?2, subject_id = ?3, status = ?4,
-                                   search_text = ?5, payload = ?6, updated_at = ?7, revision = ?8
-             WHERE id = ?1 AND revision = ?9",
+                                   search_text = ?5, payload = ?6, updated_at = ?7, revision = ?8,
+                                   archived_at = ?9, archive_reason = ?10
+             WHERE id = ?1 AND revision = ?11",
             params![
                 assertion.id.as_str(),
                 assertion.subject.kind(),
@@ -428,6 +471,8 @@ fn update_assertion(
                 payload(assertion)?,
                 time_text(assertion.updated_at),
                 assertion.revision,
+                optional_time_text(assertion.archived_at.as_ref()),
+                assertion.archive_reason.as_deref(),
                 expected_revision,
             ],
         )
@@ -468,8 +513,9 @@ fn insert_media(transaction: &Transaction<'_>, media: &Media) -> Result<()> {
     transaction
         .execute(
             "INSERT INTO media(id, kind, mime_type, file_name, content_hash, byte_size,
-                               search_text, payload, created_at, updated_at, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                               search_text, payload, created_at, updated_at, revision,
+                               archived_at, archive_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 media.id.as_str(),
                 media.kind.code(),
@@ -482,10 +528,130 @@ fn insert_media(transaction: &Transaction<'_>, media: &Media) -> Result<()> {
                 time_text(media.created_at),
                 time_text(media.updated_at),
                 media.revision,
+                optional_time_text(media.archived_at.as_ref()),
+                media.archive_reason.as_deref(),
             ],
         )
         .map_err(db_error)?;
     Ok(())
+}
+
+fn update_media(
+    transaction: &Transaction<'_>,
+    media: &Media,
+    expected_revision: u32,
+) -> Result<()> {
+    media
+        .validate()
+        .map_err(|error| StorageError::invalid(error.to_string()))?;
+    ensure_next_revision(media.revision, expected_revision, "media")?;
+    let changed = transaction
+        .execute(
+            "UPDATE media SET kind = ?2, file_name = ?3, search_text = ?4, payload = ?5,
+                              updated_at = ?6, revision = ?7, archived_at = ?8, archive_reason = ?9
+             WHERE id = ?1 AND revision = ?10",
+            params![
+                media.id.as_str(),
+                media.kind.code(),
+                media.file_name,
+                normalize(&media_search_text(media)),
+                payload(media)?,
+                time_text(media.updated_at),
+                media.revision,
+                optional_time_text(media.archived_at.as_ref()),
+                media.archive_reason.as_deref(),
+                expected_revision,
+            ],
+        )
+        .map_err(db_error)?;
+    if changed == 0 {
+        return stale_or_missing(transaction, "media", media.id.as_str(), "media");
+    }
+    Ok(())
+}
+
+// Assertions and media links use polymorphic textual references rather than
+// ordinary foreign keys. Check them inside the deletion transaction itself:
+// an application-level preflight scan alone would be vulnerable to a concurrent
+// writer inserting a reference between the scan and the commit.
+fn ensure_no_assertion_subject(transaction: &Transaction<'_>, kind: &str, id: &str) -> Result<()> {
+    let count = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM assertions WHERE subject_kind = ?1 AND subject_id = ?2",
+            params![kind, id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(db_error)?;
+    if count > 0 {
+        return Err(StorageError::conflict(format!(
+            "{kind} {id} is still the subject of {count} assertion(s)"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_no_media_target(transaction: &Transaction<'_>, kind: &str, id: &str) -> Result<()> {
+    let count = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM media_links WHERE target_kind = ?1 AND target_id = ?2",
+            params![kind, id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(db_error)?;
+    if count > 0 {
+        return Err(StorageError::conflict(format!(
+            "{kind} {id} is still the target of {count} media link(s)"
+        )));
+    }
+    Ok(())
+}
+
+fn delete_person(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+    ensure_no_assertion_subject(transaction, "person", id)?;
+    ensure_no_media_target(transaction, "person", id)?;
+    delete_entity(transaction, "people", id, "person", expected_revision)
+}
+
+fn delete_event(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+    ensure_no_assertion_subject(transaction, "event", id)?;
+    ensure_no_media_target(transaction, "event", id)?;
+    delete_entity(transaction, "events", id, "event", expected_revision)
+}
+
+fn delete_relationship(
+    transaction: &Transaction<'_>,
+    id: &str,
+    expected_revision: u32,
+) -> Result<()> {
+    ensure_no_assertion_subject(transaction, "relationship", id)?;
+    delete_entity(
+        transaction,
+        "relationships",
+        id,
+        "relationship",
+        expected_revision,
+    )
+}
+
+fn delete_source(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+    ensure_no_media_target(transaction, "source", id)?;
+    delete_entity(transaction, "sources", id, "source", expected_revision)
+}
+
+fn delete_assertion(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+    ensure_no_media_target(transaction, "assertion", id)?;
+    delete_entity(
+        transaction,
+        "assertions",
+        id,
+        "assertion",
+        expected_revision,
+    )
+}
+
+fn delete_media(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+    ensure_no_assertion_subject(transaction, "media", id)?;
+    delete_entity(transaction, "media", id, "media", expected_revision)
 }
 
 fn delete_entity(
@@ -493,12 +659,16 @@ fn delete_entity(
     table: &'static str,
     id: &str,
     kind: &'static str,
+    expected_revision: u32,
 ) -> Result<()> {
     let changed = transaction
-        .execute(&format!("DELETE FROM {table} WHERE id = ?1"), params![id])
+        .execute(
+            &format!("DELETE FROM {table} WHERE id = ?1 AND revision = ?2"),
+            params![id, expected_revision],
+        )
         .map_err(db_error)?;
     if changed == 0 {
-        return Err(StorageError::not_found(kind, id));
+        return stale_or_missing(transaction, table, id, kind);
     }
     Ok(())
 }
@@ -561,6 +731,10 @@ fn ensure_target_exists(transaction: &Transaction<'_>, target: &MediaTarget) -> 
         MediaTarget::Assertion(_) => ("assertions", "assertion"),
     };
     ensure_exists(transaction, table, target.id(), kind)
+}
+
+fn optional_time_text(value: Option<&DateTime<Utc>>) -> Option<String> {
+    value.map(|time| time_text(*time))
 }
 
 fn payload<T: serde::Serialize>(value: &T) -> Result<String> {

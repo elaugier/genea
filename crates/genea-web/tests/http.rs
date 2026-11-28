@@ -925,3 +925,297 @@ async fn web_media_upload_is_staged_then_applied_only_after_acceptance() {
         before + 1
     );
 }
+
+#[tokio::test]
+async fn web_can_propose_person_update_and_unreferenced_delete() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let person = harness
+        .application
+        .create_person(
+            genea_application::NewPerson::simple("Personne Web Éditable").expect("command"),
+            &genea_application::Actor::user(),
+        )
+        .await
+        .expect("create person");
+
+    let update = serde_json::json!({
+        "mutation": {
+            "type": "update_person",
+            "command": {
+                "id": person.id,
+                "expected_revision": person.revision,
+                "changes": {
+                    "names": [{"value": "Personne Web Corrigée", "kind": "birth", "is_primary": true}],
+                    "sex": null,
+                    "notes": "corrigée depuis le web"
+                }
+            }
+        }
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &update)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let id = view["proposal"]["id"].as_str().expect("proposal id");
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated = harness
+        .application
+        .require_person(&person.id)
+        .await
+        .expect("updated person");
+    assert_eq!(updated.display_name(), "Personne Web Corrigée");
+
+    let delete = serde_json::json!({
+        "mutation": {
+            "type": "delete_person",
+            "command": {
+                "id": person.id,
+                "expected_revision": updated.revision
+            }
+        }
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &delete)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let id = view["proposal"]["id"].as_str().expect("proposal id");
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        harness
+            .application
+            .get_person(&person.id)
+            .await
+            .expect("get person")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn web_exposes_trash_and_restore_proposals() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let person_id = genea_domain::PersonId::new(&harness.root_id).expect("person id");
+    let person = harness
+        .application
+        .require_person(&person_id)
+        .await
+        .expect("person");
+
+    let archive = serde_json::json!({
+        "mutation": {
+            "type": "archive_entity",
+            "command": {
+                "kind": "person",
+                "id": harness.root_id,
+                "expected_revision": person.revision,
+                "reason": "test de corbeille"
+            }
+        }
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &archive)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let proposal_id = view["proposal"]["id"].as_str().expect("proposal id");
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{proposal_id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, trash) = json_response(&harness, "/api/trash?limit=20").await;
+    assert_eq!(status, StatusCode::OK);
+    let entry = trash["items"]
+        .as_array()
+        .expect("trash items")
+        .iter()
+        .find(|entry| entry["id"] == harness.root_id)
+        .expect("archived root")
+        .clone();
+    assert_eq!(entry["kind"], "person");
+    assert_eq!(entry["archive_reason"], "test de corbeille");
+
+    let restore = serde_json::json!({
+        "mutation": {
+            "type": "restore_entity",
+            "command": {
+                "kind": "person",
+                "id": harness.root_id,
+                "expected_revision": entry["revision"].as_u64().expect("revision")
+            }
+        }
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &restore)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let proposal_id = view["proposal"]["id"].as_str().expect("proposal id");
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{proposal_id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        harness
+            .application
+            .get_person(&person_id)
+            .await
+            .expect("person")
+            .is_some()
+    );
+    let (status, trash) = json_response(&harness, "/api/trash?limit=20").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(trash["total"], 0);
+}
+
+#[tokio::test]
+async fn web_accepts_relaxed_event_update_dates() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let export = harness.application.export().await.expect("export");
+    let event = export.events.first().expect("event").clone();
+    let mutation = serde_json::json!({
+        "mutation": {
+            "type": "update_event",
+            "command": {
+                "id": event.id,
+                "expected_revision": event.revision,
+                "changes": {
+                    "kind": event.kind,
+                    "date": "vers 1901",
+                    "place": "Lyon",
+                    "participants": event.participants,
+                    "description": "corrigée depuis le web"
+                }
+            }
+        }
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &mutation)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let proposal_id = view["proposal"]["id"].as_str().expect("proposal id");
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{proposal_id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated = harness
+        .application
+        .export()
+        .await
+        .expect("export")
+        .events
+        .into_iter()
+        .find(|candidate| candidate.id == event.id)
+        .expect("updated event");
+    assert_eq!(
+        updated.description.as_deref(),
+        Some("corrigée depuis le web")
+    );
+    assert_eq!(
+        updated.date.as_ref().map(ToString::to_string).as_deref(),
+        Some("vers 1901")
+    );
+}
+
+#[tokio::test]
+async fn web_can_propose_and_apply_confirmed_purge() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let actor = genea_application::Actor::user();
+    let person = harness
+        .application
+        .create_person(
+            genea_application::NewPerson::simple("Personne Purge Web").expect("person command"),
+            &actor,
+        )
+        .await
+        .expect("create person");
+    harness
+        .application
+        .archive_entity(
+            genea_application::ArchiveEntity {
+                kind: genea_domain::EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: person.revision,
+                reason: Some("test purge web".to_owned()),
+            },
+            &actor,
+        )
+        .await
+        .expect("archive person");
+    let archived = harness
+        .application
+        .export()
+        .await
+        .expect("export")
+        .people
+        .into_iter()
+        .find(|candidate| candidate.id == person.id)
+        .expect("archived person in full export");
+
+    let mutation = serde_json::json!({
+        "mutation": {
+            "type": "purge_entity",
+            "command": {
+                "kind": "person",
+                "id": person.id,
+                "expected_revision": archived.revision,
+                "confirmation": "PURGER"
+            }
+        }
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &mutation)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let proposal_id = view["proposal"]["id"].as_str().expect("proposal id");
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{proposal_id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        harness
+            .application
+            .export()
+            .await
+            .expect("export")
+            .people
+            .iter()
+            .all(|candidate| candidate.id != person.id),
+        "accepted purge must physically remove the row"
+    );
+}

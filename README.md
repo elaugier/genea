@@ -316,7 +316,8 @@ genea export gedcom export.ged
 ```
 
 `genea export gedcom` produit un fichier GEDCOM 5.5.1 (`HEAD`, `INDI`, `FAM`,
-`SOUR`, `TRLR`) couvrant le même sous-ensemble que l'import : noms, sexe,
+`SOUR`, `TRLR`) limité à l'espace de travail actif (la corbeille est exclue)
+et couvrant le même sous-ensemble que l'import : noms, sexe,
 notes, événements personnels et familiaux avec dates et lieux, filiations et
 unions, sources et citations. Les identifiants importés (`gedcom.xref`) sont
 réutilisés pour rester stables. Ce qui n'a pas d'équivalent GEDCOM —
@@ -367,14 +368,49 @@ OS hôte. Deux images sont fournies dans `docker/` :
   Cibles disponibles : `dist-linux-x86_64`, `dist-linux-aarch64` (binaires
   musl statiques), `dist-windows-x86_64`, `dist-windows-aarch64` (MSVC). Les
   artefacts sont nommés `genea-<os>-<arch>[.exe]` et déposés dans `dist/`.
-  macOS est exclu.
+  macOS peut être compilé en mode expérimental, mais les artefacts ne sont pas signés ni notarisés tant qu'aucun certificat Apple Developer ID n'est configuré.
+
+## Décisions de diffusion
+
+Les choix actuels de distribution et de sécurité sont consignés dans
+[`docs/release-decisions.md`](docs/release-decisions.md) : beta Windows non
+signée avec checksums, macOS expérimental non notarisé, extensions externes
+expérimentales et désactivées par défaut, chiffrement applicatif différé au
+profit documenté de BitLocker/FileVault/LUKS, suppression conçue comme
+archivage/corbeille avec purge explicite, documentation utilisateur publiée à
+terme via GitHub Pages.
+
+## Édition, corbeille et purge
+
+L'interface web permet de proposer la modification des personnes, événements,
+relations, sources, assertions et métadonnées de médias. Chaque modification
+transporte la révision affichée ; une révision obsolète produit un conflit au
+lieu d'écraser une écriture concurrente. Comme pour les créations, rien n'est
+appliqué directement par le navigateur : la modification devient une
+proposition qu'un humain doit accepter.
+
+La suppression ordinaire est une corbeille restaurable. Les lignes archivées
+sont masquées des listes, recherches et vues actives ; leurs dépendances sont
+également masquées de l'espace de travail lorsqu'elles ne peuvent plus être
+interprétées. Les exports JSON portables complets conservent ces lignes afin
+de ne pas transformer une sauvegarde en destruction silencieuse. L'export
+GEDCOM, lui, représente l'espace de travail actif et exclut la corbeille.
+
+La purge définitive est séparée de l'archivage. Elle exige que la ligne soit
+dans la corbeille, que sa révision soit exacte et que le mot `PURGER` soit
+saisi ; les dépendances structurelles restantes bloquent l'opération. Les
+liens de médias vers la cible sont retirés dans la même transaction. Les
+octets d'un média purgé sont supprimés lorsqu'aucun autre média ne partage la
+même empreinte ; un échec de suppression d'objet est journalisé dans l'audit
+`media.purge_blob_failed` et pourra nécessiter un nettoyage ultérieur. Une
+purge ne modifie ni les sauvegardes ni les exports déjà créés.
 
 ## Limites factuelles du MVP
 
-- L'interface web peut créer des propositions (personne, relation, événement,
-  source, assertion) et décider des propositions en attente (ADR 0007), jamais
-  appliquer une mutation directement : toute écriture reste soumise à
-  confirmation humaine. Le téléversement web d'images/PDF écrit d'abord les
+- L'interface web peut créer des propositions de création, correction,
+  archivage, restauration ou purge et décider des propositions en attente
+  (ADR 0007), jamais appliquer une mutation directement : toute écriture reste
+  soumise à confirmation humaine. Le téléversement web d'images/PDF écrit d'abord les
   octets dans le magasin adressé par contenu, crée une proposition, puis
   n'enregistre les métadonnées et le lien qu'après acceptation ; les blobs
   rejetés ne sont pas encore nettoyés automatiquement.
@@ -384,14 +420,14 @@ OS hôte. Deux images sont fournies dans `docker/` :
   Assistant du web affichent la réponse progressivement ; la TUI affiche la
   réponse complète une fois le tour terminé. L'onglet web liste les
   conversations persistées et permet de reprendre leur historique après un
-  rechargement ; il n'existe pas encore de purge ou d'effacement dédié.
+  rechargement ; il n'existe pas encore d'effacement dédié des conversations.
 - Il n'y a pas de moteur GGUF intégré : un modèle local doit être servi par
   `llama-server`, Ollama ou un service compatible.
 - L'import GEDCOM couvre un sous-ensemble (voir « Import GEDCOM ») ; l'export
   GEDCOM couvre le même sous-ensemble, mais les relations de fratrie, les
   médias, les genres de noms et les statuts d'assertion n'y ont pas
   d'équivalent et sont signalés comme avertissements.
-- L'extension d'exemple ne reçoit que les données d'une personne et de ses
+- Les extensions externes sont expérimentales, désactivées par défaut et hors du parcours grand public. L'extension d'exemple ne reçoit que les données d'une personne et de ses
   événements ; il n'existe pas encore de registre d'extensions distant.
 - L'interface utilisateur est en français ; la CLI et les documents de
   conception sont en français, les identifiants et schémas en anglais.

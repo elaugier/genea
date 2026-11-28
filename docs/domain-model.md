@@ -215,7 +215,15 @@ Chaque entité structurée porte :
 - `created_at` et `updated_at` (UTC) ;
 - `revision`, entière et monotone, utilisée pour le contrôle de concurrence
   optimiste ;
+- `archived_at` et `archive_reason`, absents dans l'espace de travail actif et
+  renseignés lorsque l'entité est placée dans la corbeille ;
 - éventuellement `metadata` et des champs de notes.
+
+L'archivage est une suppression logique : les listes, recherches et vues de
+dépendances masquent l'entité, tandis que les exports portables complets la
+conservent pour permettre restauration et audit. La purge physique est une
+opération distincte, explicitement confirmée, et ne modifie pas les anciennes
+sauvegardes ou exports.
 
 La provenance détaillée vit dans deux endroits complémentaires :
 

@@ -144,6 +144,7 @@ const viewSections = {
   chat: "view-chat",
   sources: "view-sources",
   proposals: "view-proposals",
+  trash: "view-trash",
   audit: "view-audit",
 };
 
@@ -164,6 +165,7 @@ function switchView(view) {
   }
   if (view === "sources") loadSources();
   if (view === "proposals") loadProposals();
+  if (view === "trash") loadTrash();
   if (view === "audit") loadAudit();
 }
 
@@ -354,6 +356,340 @@ function mediaUploadForm(personId) {
   return form;
 }
 
+
+function personDisplayName(person) {
+  const primary = person.names.find((name) => name.is_primary) || person.names[0];
+  return person.display_name || (primary && primary.value) || person.id;
+}
+
+async function proposePersonUpdate(event, person) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const name = form.querySelector('[name="name"]').value.trim();
+  if (!name) {
+    notify("Le nom principal est nécessaire.", "error");
+    return;
+  }
+  const selectedSex = form.querySelector('[name="sex"]').value || null;
+  // `Sex::Other` is serialized as an object and is not editable in this small
+  // form. Preserve it instead of silently erasing an imported value; ordinary
+  // female/male/intersex values can still be cleared explicitly.
+  const sex = selectedSex || (person.sex && typeof person.sex === "object" ? person.sex : null);
+  const notes = form.querySelector('[name="notes"]').value.trim() || null;
+  const names = person.names.map((existing) => ({ ...existing }));
+  const primaryIndex = names.findIndex((existing) => existing.is_primary);
+  if (primaryIndex >= 0) {
+    names[primaryIndex] = { ...names[primaryIndex], value: name };
+  } else {
+    names.unshift({ value: name, kind: "birth", is_primary: true });
+  }
+  const mutation = {
+    type: "update_person",
+    command: {
+      id: person.id,
+      expected_revision: person.revision,
+      changes: {
+        names,
+        sex,
+        notes,
+      },
+    },
+  };
+  try {
+    await apiSend("/api/proposals", "POST", {
+      mutation,
+      rationale: `Modification de « ${personDisplayName(person)} » proposée depuis la fiche web.`,
+    });
+    notify("Modification proposée ; acceptez-la dans l’onglet Propositions.", "ok");
+    refreshPendingCount();
+  } catch (error) {
+    notify(`Modification impossible : ${error.message}`, "error");
+  }
+}
+
+async function proposePersonDelete(person) {
+  await proposeArchive(
+    "person",
+    person.id,
+    person.revision,
+    personDisplayName(person)
+  );
+}
+
+function personAdministration(person) {
+  const primary = person.names.find((name) => name.is_primary) || person.names[0] || { value: "" };
+  const sexValue = typeof person.sex === "string" ? person.sex : "";
+  const form = node(
+    "form",
+    { class: "media-upload person-admin" },
+    node("strong", { text: "Corriger ou supprimer" }),
+    node("input", { type: "text", name: "name", value: primary.value, required: "required" }),
+    node(
+      "select",
+      { name: "sex" },
+      node("option", { value: "", text: "Sexe non précisé" }),
+      node("option", { value: "female", text: "Femme" }),
+      node("option", { value: "male", text: "Homme" }),
+      node("option", { value: "intersex", text: "Intersexe" })
+    ),
+    node("textarea", { name: "notes", rows: "2", placeholder: "Notes" }, person.notes || ""),
+    node(
+      "div",
+      { class: "proposal-actions" },
+      node("button", { class: "btn", type: "submit", text: "Proposer la correction" }),
+      node("button", {
+        class: "btn btn-reject",
+        type: "button",
+        text: "Proposer l’archivage",
+        onclick: () => proposePersonDelete(person),
+      })
+    ),
+    node("small", {
+      class: "muted",
+      text: `Révision ${person.revision}. Rien n’est appliqué sans confirmation. L’archivage masque la personne et ses liens sans détruire les données.`,
+    })
+  );
+  form.querySelector('select[name="sex"]').value = ["female", "male", "intersex"].includes(sexValue) ? sexValue : "";
+  form.addEventListener("submit", (event) => proposePersonUpdate(event, person));
+  return form;
+}
+
+function calendarDateText(date) {
+  if (!date) return "";
+  let text = String(date.year);
+  if (date.month) {
+    text += `-${String(date.month).padStart(2, "0")}`;
+    if (date.day) text += `-${String(date.day).padStart(2, "0")}`;
+  }
+  return text;
+}
+
+function dateInputValue(date) {
+  if (!date) return "";
+  if (date.original) return date.original;
+  const from = calendarDateText(date.from);
+  const to = calendarDateText(date.to);
+  switch (date.qualifier) {
+    case "about": return `vers ${from}`;
+    case "before": return `avant ${from}`;
+    case "after": return `après ${from}`;
+    case "between": return to ? `entre ${from} et ${to}` : `après ${from}`;
+    default: return from;
+  }
+}
+
+function inlineEditor(summary, form) {
+  return node(
+    "details",
+    { class: "inline-editor" },
+    node("summary", { text: summary }),
+    form
+  );
+}
+
+function archiveButton(kind, entity, label) {
+  return node("button", {
+    class: "btn btn-reject btn-small",
+    type: "button",
+    text: "Archiver…",
+    onclick: () => proposeArchive(kind, entity.id, entity.revision, label),
+  });
+}
+
+function editorActions() {
+  return node(
+    "div",
+    { class: "proposal-actions" },
+    node("button", { class: "btn", type: "submit", text: "Proposer la correction" })
+  );
+}
+
+async function submitEntityUpdate(event, mutation, label) {
+  event.preventDefault();
+  await proposeMutation(
+    mutation,
+    `Correction de « ${label} » proposée depuis l’interface web.`,
+    "Correction proposée ; acceptez-la dans l’onglet Propositions."
+  );
+}
+
+function eventEditor(event) {
+  const form = node(
+    "form",
+    { class: "inline-form" },
+    node("label", {}, node("span", { text: "Date" }),
+      node("input", { type: "text", name: "date", value: dateInputValue(event.date), placeholder: "vers 1900, 1900-05-12…" })),
+    node("label", {}, node("span", { text: "Lieu" }),
+      node("input", { type: "text", name: "place", value: event.place ? event.place.name : "" })),
+    node("label", {}, node("span", { text: "Description" }),
+      node("textarea", { name: "description", rows: "2" }, event.description || "")),
+    editorActions()
+  );
+  form.addEventListener("submit", (submit) => {
+    const date = form.querySelector('[name="date"]').value.trim() || null;
+    const place = form.querySelector('[name="place"]').value.trim() || null;
+    const description = form.querySelector('[name="description"]').value.trim() || null;
+    submitEntityUpdate(submit, {
+      type: "update_event",
+      command: {
+        id: event.id,
+        expected_revision: event.revision,
+        changes: {
+          kind: event.kind,
+          date,
+          place,
+          participants: event.participants,
+          description,
+        },
+      },
+    }, eventLabel(event.kind));
+  });
+  return inlineEditor("Corriger date, lieu ou description", form);
+}
+
+function relationshipEditor(relationship) {
+  const form = node(
+    "form",
+    { class: "inline-form" },
+    node("label", {}, node("span", { text: "Début" }),
+      node("input", { type: "text", name: "start", value: dateInputValue(relationship.start_date) })),
+    node("label", {}, node("span", { text: "Fin" }),
+      node("input", { type: "text", name: "end", value: dateInputValue(relationship.end_date) })),
+    node("label", {}, node("span", { text: "Notes" }),
+      node("textarea", { name: "notes", rows: "2" }, relationship.notes || "")),
+    editorActions()
+  );
+  form.addEventListener("submit", (submit) => {
+    submitEntityUpdate(submit, {
+      type: "update_relationship",
+      command: {
+        id: relationship.id,
+        expected_revision: relationship.revision,
+        changes: {
+          kind: relationship.kind,
+          participants: relationship.participants,
+          start_date: form.querySelector('[name="start"]').value.trim() || null,
+          end_date: form.querySelector('[name="end"]').value.trim() || null,
+          notes: form.querySelector('[name="notes"]').value.trim() || null,
+        },
+      },
+    }, relationshipLabel(relationship.kind));
+  });
+  return inlineEditor("Corriger dates ou notes", form);
+}
+
+function assertionEditor(assertion) {
+  const status = node(
+    "select",
+    { name: "status" },
+    node("option", { value: "documented", text: "Documenté" }),
+    node("option", { value: "hypothetical", text: "Hypothèse" }),
+    node("option", { value: "disputed", text: "Contesté" }),
+    node("option", { value: "refuted", text: "Réfuté" }),
+    node("option", { value: "uncertain", text: "Incertain" })
+  );
+  status.value = typeof assertion.status === "string" ? assertion.status : "uncertain";
+  const form = node(
+    "form",
+    { class: "inline-form" },
+    node("label", {}, node("span", { text: "Proposition" }),
+      node("textarea", { name: "proposition", rows: "3", required: "required" }, assertion.proposition)),
+    node("label", {}, node("span", { text: "Statut" }), status),
+    node("label", {}, node("span", { text: "Confiance (1 à 100, facultatif)" }),
+      node("input", { type: "number", name: "confidence", min: "1", max: "100", value: assertion.confidence || "" })),
+    editorActions()
+  );
+  form.addEventListener("submit", (submit) => {
+    const confidenceText = form.querySelector('[name="confidence"]').value.trim();
+    submitEntityUpdate(submit, {
+      type: "update_assertion",
+      command: {
+        id: assertion.id,
+        expected_revision: assertion.revision,
+        changes: {
+          subject: assertion.subject,
+          proposition: form.querySelector('[name="proposition"]').value.trim(),
+          status: status.value,
+          source_ids: assertion.source_ids,
+          author: assertion.author,
+          confidence: confidenceText ? Number(confidenceText) : null,
+        },
+      },
+    }, `assertion ${assertion.id}`);
+  });
+  return inlineEditor("Corriger la proposition ou le statut", form);
+}
+
+function mediaEditor(media) {
+  const form = node(
+    "form",
+    { class: "inline-form" },
+    node("label", {}, node("span", { text: "Nom de fichier" }),
+      node("input", { type: "text", name: "file_name", required: "required", value: media.file_name })),
+    node("label", {}, node("span", { text: "Légende" }),
+      node("textarea", { name: "caption", rows: "2" }, media.caption || "")),
+    editorActions(),
+    node("small", { class: "muted", text: "Les octets, le type MIME et l’empreinte ne sont pas modifiables." })
+  );
+  form.addEventListener("submit", (submit) => {
+    submitEntityUpdate(submit, {
+      type: "update_media",
+      command: {
+        id: media.id,
+        expected_revision: media.revision,
+        changes: {
+          kind: media.kind,
+          file_name: form.querySelector('[name="file_name"]').value.trim(),
+          caption: form.querySelector('[name="caption"]').value.trim() || null,
+        },
+      },
+    }, media.file_name);
+  });
+  return inlineEditor("Corriger le nom ou la légende", form);
+}
+
+function sourceEditor(source) {
+  const input = (name, value, placeholder = "") => node("input", {
+    type: "text",
+    name,
+    value: value || "",
+    placeholder,
+  });
+  const form = node(
+    "form",
+    { class: "inline-form" },
+    node("label", {}, node("span", { text: "Titre" }), input("title", source.title)),
+    node("label", {}, node("span", { text: "Cote d’archive" }), input("archive_reference", source.archive_reference)),
+    node("label", {}, node("span", { text: "Dépôt" }), input("repository", source.repository)),
+    node("label", {}, node("span", { text: "URL" }), input("url", source.url, "https://…")),
+    node("label", {}, node("span", { text: "Description" }),
+      node("textarea", { name: "description", rows: "2" }, source.description || "")),
+    node("label", {}, node("span", { text: "Notes de consultation" }),
+      node("textarea", { name: "consultation_notes", rows: "2" }, source.consultation_notes || "")),
+    editorActions()
+  );
+  form.addEventListener("submit", (submit) => {
+    const text = (name) => form.querySelector(`[name="${name}"]`).value.trim() || null;
+    submitEntityUpdate(submit, {
+      type: "update_source",
+      command: {
+        id: source.id,
+        expected_revision: source.revision,
+        changes: {
+          kind: source.kind,
+          title: form.querySelector('[name="title"]').value.trim(),
+          archive_reference: text("archive_reference"),
+          repository: text("repository"),
+          description: text("description"),
+          url: text("url"),
+          consultation_notes: text("consultation_notes"),
+        },
+      },
+    }, source.title);
+  });
+  return inlineEditor("Corriger la source", form);
+}
+
 function renderPerson(detail, tree) {
   const person = detail.person;
   const container = $("#person-detail");
@@ -379,7 +715,7 @@ function renderPerson(detail, tree) {
   const header = node(
     "div",
     { class: "detail-head" },
-    node("div", {}, node("h2", { text: person.display_name || person.id }), node("p", { class: "muted", text: person.id })),
+    node("div", {}, node("h2", { text: personDisplayName(person) }), node("p", { class: "muted", text: person.id })),
     node(
       "button",
       {
@@ -394,7 +730,7 @@ function renderPerson(detail, tree) {
     )
   );
 
-  const fragments = [header, metadata];
+  const fragments = [header, metadata, personAdministration(person)];
   if (person.notes) fragments.push(node("p", { text: person.notes }));
 
   fragments.push(sectionTitle("Noms"));
@@ -414,7 +750,13 @@ function renderPerson(detail, tree) {
           { class: "entry" },
           node("strong", { text: eventLabel(event.kind) }),
           node("div", { class: "muted", text: `${escapeDate(event.date)}${event.place ? ` · ${event.place.name}` : ""}` }),
-          participants ? node("small", { text: participants }) : null
+          participants ? node("small", { text: participants }) : null,
+          node(
+            "div",
+            { class: "entry-actions" },
+            eventEditor(event),
+            archiveButton("event", event, eventLabel(event.kind))
+          )
         )
       );
     }
@@ -434,7 +776,13 @@ function renderPerson(detail, tree) {
           { class: "entry" },
           node("strong", { text: relationshipLabel(view.relationship.kind) }),
           node("div", { class: "muted", text: people }),
-          node("small", { text: view.relationship.id })
+          node("small", { text: view.relationship.id }),
+          node(
+            "div",
+            { class: "entry-actions" },
+            relationshipEditor(view.relationship),
+            archiveButton("relationship", view.relationship, relationshipLabel(view.relationship.kind))
+          )
         )
       );
     }
@@ -453,7 +801,13 @@ function renderPerson(detail, tree) {
           { class: "entry" },
           node("span", { class: "status", text: assertion.status }),
           node("div", { text: assertion.proposition }),
-          node("small", { text: `${assertion.source_ids.length} source(s) · confiance ${Math.round(assertion.confidence * 100)} %` })
+          node("small", { text: `${assertion.source_ids.length} source(s) · confiance ${assertion.confidence == null ? "non renseignée" : `${assertion.confidence} %`}` }),
+          node(
+            "div",
+            { class: "entry-actions" },
+            assertionEditor(assertion),
+            archiveButton("assertion", assertion, assertion.id)
+          )
         )
       );
     }
@@ -476,7 +830,13 @@ function renderPerson(detail, tree) {
           "figcaption",
           {},
           node("a", { href: url, target: "_blank", rel: "noopener", text: media.file_name }),
-          node("div", { text: `${media.kind} · ${media.byte_size} octets` })
+          node("div", { text: `${typeof media.kind === "string" ? media.kind : "média"} · ${media.byte_size} octets` }),
+          node(
+            "div",
+            { class: "entry-actions" },
+            mediaEditor(media),
+            archiveButton("media", media, media.file_name)
+          )
         )
       );
       grid.append(figure);
@@ -679,7 +1039,162 @@ async function loadSources() {
           node("p", { class: "muted", text: source.kind }),
           source.repository ? node("p", { text: `Dépôt : ${source.repository}` }) : null,
           source.citation ? node("pre", { text: source.citation }) : null,
-          node("small", { class: "muted", text: source.id })
+          source.description ? node("p", { text: source.description }) : null,
+          node("small", { class: "muted", text: `${source.id} · révision ${source.revision}` }),
+          node(
+            "div",
+            { class: "entry-actions" },
+            sourceEditor(source),
+            archiveButton("source", source, source.title)
+          )
+        )
+      );
+    }
+  } catch (error) {
+    failure(container, error);
+  }
+}
+
+// -------------------------------------------------------- mutation helpers
+
+async function proposeMutation(mutation, rationale, successMessage) {
+  try {
+    await apiSend("/api/proposals", "POST", { mutation, rationale });
+    notify(successMessage, "ok");
+    refreshPendingCount();
+    return true;
+  } catch (error) {
+    notify(`Proposition impossible : ${error.message}`, "error");
+    return false;
+  }
+}
+
+const kindLabels = {
+  person: "personne",
+  event: "événement",
+  relationship: "relation",
+  source: "source",
+  assertion: "assertion",
+  media: "média",
+};
+
+async function proposeArchive(kind, id, revision, label) {
+  const kindLabel = kindLabels[kind] || kind;
+  if (!window.confirm(
+    `Proposer l’archivage de « ${label} » ?
+
+` +
+    "La ligne sera masquée de l’espace de travail, sans suppression physique. " +
+    "Elle restera restaurable depuis la corbeille après confirmation."
+  )) {
+    return;
+  }
+  const reason = window.prompt("Motif d’archivage (facultatif) :", "correction ou doublon");
+  if (reason === null) return;
+  await proposeMutation(
+    {
+      type: "archive_entity",
+      command: {
+        kind,
+        id,
+        expected_revision: revision,
+        reason: reason.trim() || null,
+      },
+    },
+    `Archivage de ${kindLabel} « ${label} » proposé depuis l’interface web.`,
+    "Archivage proposé ; acceptez-le dans l’onglet Propositions."
+  );
+}
+
+async function proposePurge(entry) {
+  const label = entry.title || entry.id;
+  const confirmation = window.prompt(
+    `Purge définitive de « ${label} ».
+
+` +
+      "Cette action efface physiquement la ligne de la base actuelle et ne peut pas être annulée. " +
+      "Les sauvegardes antérieures ne sont pas modifiées.\n\n" +
+      "Saisissez exactement PURGER pour créer la proposition :"
+  );
+  if (confirmation === null) return;
+  if (confirmation.trim() !== "PURGER") {
+    window.alert("Purge annulée : il faut saisir exactement PURGER.");
+    return;
+  }
+  const purged = await proposeMutation(
+    {
+      type: "purge_entity",
+      command: {
+        kind: entry.kind,
+        id: entry.id,
+        expected_revision: entry.revision,
+        confirmation: "PURGER",
+      },
+    },
+    `Purge définitive de « ${label} » demandée depuis la corbeille.`,
+    "Purge proposée ; acceptez-la dans l’onglet Propositions."
+  );
+  if (purged) switchView("proposals");
+}
+
+async function proposeRestore(entry) {
+  const label = entry.title || entry.id;
+  if (!window.confirm(`Proposer la restauration de « ${label} » ?`)) return;
+  const restored = await proposeMutation(
+    {
+      type: "restore_entity",
+      command: {
+        kind: entry.kind,
+        id: entry.id,
+        expected_revision: entry.revision,
+      },
+    },
+    `Restauration de « ${label} » demandée depuis la corbeille.`,
+    "Restauration proposée ; acceptez-la dans l’onglet Propositions."
+  );
+  if (restored) switchView("proposals");
+}
+
+// --------------------------------------------------------------------- trash
+
+async function loadTrash() {
+  const container = $("#trash");
+  container.replaceChildren(node("p", { class: "empty" }, "Chargement…"));
+  try {
+    const data = await api("/api/trash?limit=300");
+    container.replaceChildren();
+    if (data.items.length === 0) {
+      container.append(node("p", { class: "empty" }, "La corbeille est vide."));
+      return;
+    }
+    for (const entry of data.items) {
+      const kindLabel = kindLabels[entry.kind] || entry.kind;
+      const restore = node("button", {
+        class: "btn",
+        type: "button",
+        text: "Proposer la restauration",
+        onclick: () => proposeRestore(entry),
+      });
+      const purge = node("button", {
+        class: "btn btn-reject",
+        type: "button",
+        text: "Proposer la purge…",
+        onclick: () => proposePurge(entry),
+      });
+      container.append(
+        node(
+          "article",
+          { class: "card" },
+          node(
+            "div",
+            { class: "detail-head" },
+            node("h3", { text: entry.title || entry.id }),
+            node("span", { class: "status", text: kindLabel })
+          ),
+          node("p", { class: "muted", text: `${entry.id} · révision ${entry.revision}` }),
+          entry.archive_reason ? node("p", { text: `Motif : ${entry.archive_reason}` }) : null,
+          node("p", { class: "muted", text: `Archivé le ${entry.archived_at}` }),
+          node("div", { class: "actions" }, restore, purge)
         )
       );
     }
@@ -696,6 +1211,16 @@ const mutationLabels = {
   create_event: "création d’événement",
   create_source: "création de source",
   create_assertion: "création d’assertion",
+  update_person: "modification de personne",
+  update_event: "modification d’événement",
+  update_relationship: "modification de relation",
+  update_source: "modification de source",
+  update_assertion: "modification d’assertion",
+  update_media: "modification de média",
+  archive_entity: "archivage",
+  restore_entity: "restauration",
+  purge_entity: "purge définitive",
+  delete_person: "archivage de personne",
 };
 
 function mutationLabel(mutation) {

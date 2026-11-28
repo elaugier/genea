@@ -458,3 +458,736 @@ async fn json_import_rejects_broken_references_before_writing() {
     assert_eq!(restored.application.stats().await.expect("stats").people, 0);
     assert_eq!(restored.application.stats().await.expect("stats").events, 0);
 }
+
+#[tokio::test]
+async fn person_update_archive_and_restore_use_revisions_and_audit() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let person = harness
+        .application
+        .create_person(
+            NewPerson::simple("Personne À Modifier").expect("command"),
+            &actor,
+        )
+        .await
+        .expect("create person");
+
+    let updated = harness
+        .application
+        .update_person(
+            genea_application::UpdatePerson {
+                id: person.id.clone(),
+                expected_revision: person.revision,
+                changes: NewPerson::simple("Personne Corrigée")
+                    .expect("command")
+                    .with_notes(Some("Correction test".to_owned())),
+            },
+            &actor,
+        )
+        .await
+        .expect("update person");
+    assert_eq!(updated.revision, person.revision + 1);
+    assert_eq!(updated.display_name(), "Personne Corrigée");
+    assert_eq!(updated.notes.as_deref(), Some("Correction test"));
+
+    let stale = harness
+        .application
+        .update_person(
+            genea_application::UpdatePerson {
+                id: person.id.clone(),
+                expected_revision: person.revision,
+                changes: NewPerson::simple("Écrasement").expect("command"),
+            },
+            &actor,
+        )
+        .await;
+    assert!(matches!(
+        stale,
+        Err(genea_application::ApplicationError::Conflict(_))
+    ));
+
+    harness
+        .application
+        .delete_person(
+            genea_application::DeletePerson {
+                id: person.id.clone(),
+                expected_revision: updated.revision,
+            },
+            &actor,
+        )
+        .await
+        .expect("archive unreferenced person");
+    assert!(
+        harness
+            .application
+            .get_person(&person.id)
+            .await
+            .expect("get person")
+            .is_none()
+    );
+    let stored = harness
+        .store
+        .get_person(&person.id)
+        .await
+        .expect("raw get")
+        .expect("archived row remains");
+    assert!(stored.archived_at.is_some());
+
+    let trash = harness
+        .application
+        .list_archived(PageRequest::first(20))
+        .await
+        .expect("trash");
+    let entry = trash
+        .items
+        .iter()
+        .find(|entry| entry.kind == EntityKind::Person && entry.id == person.id.to_string())
+        .expect("person in trash");
+    harness
+        .application
+        .restore_entity(
+            genea_application::RestoreEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: entry.revision,
+            },
+            &actor,
+        )
+        .await
+        .expect("restore person");
+    let restored = harness
+        .application
+        .require_person(&person.id)
+        .await
+        .expect("restored active person");
+    assert!(restored.archived_at.is_none());
+    assert_eq!(restored.revision, entry.revision + 1);
+
+    let audit = harness
+        .store
+        .recent_audit(20)
+        .await
+        .expect("audit")
+        .into_iter()
+        .map(|entry| entry.action)
+        .collect::<Vec<_>>();
+    assert!(audit.contains(&"person.update".to_owned()));
+    assert!(audit.contains(&"person.archive".to_owned()));
+    assert!(audit.contains(&"person.restore".to_owned()));
+}
+
+#[tokio::test]
+async fn archiving_a_referenced_person_hides_dependencies_without_losing_export() {
+    let harness = harness().await;
+    let demo = seed_demo(&harness.application).await.expect("seed demo");
+    let person = harness
+        .application
+        .require_person(&demo.root)
+        .await
+        .expect("person");
+    let before = harness.application.stats().await.expect("stats");
+    let (active_gedcom, _) = harness
+        .application
+        .export_gedcom()
+        .await
+        .expect("active GEDCOM before archive");
+    assert!(active_gedcom.contains("1 NAME Aurélie Verdier"));
+    let active_search = harness
+        .application
+        .search(
+            "1961-02-18",
+            vec![EntityKind::Event],
+            PageRequest::first(10),
+        )
+        .await
+        .expect("active event search");
+    assert_eq!(active_search.total, 1);
+
+    harness
+        .application
+        .delete_person(
+            genea_application::DeletePerson {
+                id: demo.root.clone(),
+                expected_revision: person.revision,
+            },
+            &Actor::user(),
+        )
+        .await
+        .expect("archive referenced person");
+
+    assert!(
+        harness
+            .application
+            .get_person(&demo.root)
+            .await
+            .expect("get person")
+            .is_none()
+    );
+    let events = harness
+        .store
+        .events_for_person(&demo.root, PageRequest::first(10))
+        .await
+        .expect("events");
+    let relationships = harness
+        .store
+        .relationships_for_person(&demo.root, PageRequest::first(10))
+        .await
+        .expect("relationships");
+    assert_eq!(events.total, 0, "events of an archived person are hidden");
+    assert_eq!(
+        relationships.total, 0,
+        "relationships of an archived person are hidden"
+    );
+    let after = harness.application.stats().await.expect("stats");
+    assert_eq!(after.people, before.people - 1);
+    assert!(
+        after.events < before.events,
+        "workspace stats must exclude events hidden by the archived participant"
+    );
+    assert!(
+        after.relationships < before.relationships,
+        "workspace stats must exclude relationships hidden by the archived participant"
+    );
+
+    // A portable export is a backup: it must include the archived person and
+    // the dependent rows hidden from the active workspace, or restore/migration
+    // would silently lose genealogical data.
+    let export = harness
+        .application
+        .export_with_media(true)
+        .await
+        .expect("export");
+    assert!(export.people.iter().any(|person| person.id == demo.root));
+    assert_eq!(export.events.len() as u64, before.events);
+    assert_eq!(export.relationships.len() as u64, before.relationships);
+
+    // GEDCOM is an interoperable rendering of the active workspace, not a
+    // backup format: archived people and rows hidden through them must not
+    // reappear there.
+    let (gedcom, _) = harness
+        .application
+        .export_gedcom()
+        .await
+        .expect("active GEDCOM");
+    assert!(!gedcom.contains("1 NAME Aurélie Verdier"));
+    let hidden_search = harness
+        .application
+        .search(
+            "1961-02-18",
+            vec![EntityKind::Event],
+            PageRequest::first(10),
+        )
+        .await
+        .expect("hidden event search");
+    assert_eq!(
+        hidden_search.total, 0,
+        "search must not expose an event hidden by an archived participant"
+    );
+
+    let portable = serde_json::to_string(&export).expect("serialize export");
+    let restored_harness = crate::harness().await;
+    restored_harness
+        .application
+        .import_json(&portable, false)
+        .await
+        .expect("import archived snapshot");
+    let imported_trash = restored_harness
+        .application
+        .list_archived(PageRequest::first(20))
+        .await
+        .expect("imported trash");
+    assert!(
+        imported_trash
+            .items
+            .iter()
+            .any(|entry| entry.kind == EntityKind::Person && entry.id == demo.root.to_string())
+    );
+    assert!(
+        restored_harness
+            .application
+            .get_person(&demo.root)
+            .await
+            .expect("imported active lookup")
+            .is_none()
+    );
+
+    let trash = harness
+        .application
+        .list_archived(PageRequest::first(20))
+        .await
+        .expect("trash");
+    let entry = trash
+        .items
+        .iter()
+        .find(|entry| entry.kind == EntityKind::Person && entry.id == demo.root.to_string())
+        .expect("person in trash");
+    harness
+        .application
+        .restore_entity(
+            genea_application::RestoreEntity {
+                kind: EntityKind::Person,
+                id: demo.root.to_string(),
+                expected_revision: entry.revision,
+            },
+            &Actor::user(),
+        )
+        .await
+        .expect("restore referenced person");
+    assert!(
+        harness
+            .application
+            .get_person(&demo.root)
+            .await
+            .expect("get restored person")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn all_entity_kinds_can_be_updated_with_optimistic_revisions() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    seed_demo(&harness.application).await.expect("seed demo");
+    let export = harness.application.export().await.expect("export");
+
+    let event = export.events.first().expect("event").clone();
+    let updated_event = harness
+        .application
+        .update_event(
+            genea_application::UpdateEvent {
+                id: event.id.clone(),
+                expected_revision: event.revision,
+                changes: genea_application::NewEvent {
+                    kind: event.kind.clone(),
+                    date: event.date.clone(),
+                    place: event.place.clone(),
+                    participants: event.participants.clone(),
+                    description: Some("description corrigée".to_owned()),
+                },
+            },
+            &actor,
+        )
+        .await
+        .expect("update event");
+    assert_eq!(updated_event.revision, event.revision + 1);
+    assert_eq!(
+        updated_event.description.as_deref(),
+        Some("description corrigée")
+    );
+
+    let relationship = export.relationships.first().expect("relationship").clone();
+    let updated_relationship = harness
+        .application
+        .update_relationship(
+            genea_application::UpdateRelationship {
+                id: relationship.id.clone(),
+                expected_revision: relationship.revision,
+                changes: genea_application::NewRelationship {
+                    kind: relationship.kind.clone(),
+                    participants: relationship.participants.clone(),
+                    start_date: relationship.start_date.clone(),
+                    end_date: relationship.end_date.clone(),
+                    notes: Some("relation corrigée".to_owned()),
+                },
+            },
+            &actor,
+        )
+        .await
+        .expect("update relationship");
+    assert_eq!(updated_relationship.revision, relationship.revision + 1);
+    assert_eq!(
+        updated_relationship.notes.as_deref(),
+        Some("relation corrigée")
+    );
+
+    let source = export.sources.first().expect("source").clone();
+    let updated_source = harness
+        .application
+        .update_source(
+            genea_application::UpdateSource {
+                id: source.id.clone(),
+                expected_revision: source.revision,
+                changes: genea_application::NewSource {
+                    kind: source.kind.clone(),
+                    title: format!("{} — corrigée", source.title),
+                    archive_reference: source.archive_reference.clone(),
+                    repository: source.repository.clone(),
+                    description: source.description.clone(),
+                    url: source.url.clone(),
+                    consultation_notes: Some("consultation vérifiée".to_owned()),
+                },
+            },
+            &actor,
+        )
+        .await
+        .expect("update source");
+    assert_eq!(updated_source.revision, source.revision + 1);
+    assert!(updated_source.title.ends_with("corrigée"));
+
+    let assertion = export.assertions.first().expect("assertion").clone();
+    let updated_assertion = harness
+        .application
+        .update_assertion(
+            genea_application::UpdateAssertion {
+                id: assertion.id.clone(),
+                expected_revision: assertion.revision,
+                changes: genea_application::NewAssertion {
+                    subject: assertion.subject.clone(),
+                    proposition: format!("{} (précisée)", assertion.proposition),
+                    status: assertion.status,
+                    source_ids: assertion.source_ids.clone(),
+                    author: assertion.author.clone(),
+                    confidence: Some(80),
+                },
+            },
+            &actor,
+        )
+        .await
+        .expect("update assertion");
+    assert_eq!(updated_assertion.revision, assertion.revision + 1);
+    assert_eq!(updated_assertion.confidence, Some(80));
+
+    let media = export.media.first().expect("media").media.clone();
+    let updated_media = harness
+        .application
+        .update_media(
+            genea_application::UpdateMedia {
+                id: media.id.clone(),
+                expected_revision: media.revision,
+                changes: genea_application::MediaMetadataChange {
+                    kind: media.kind.clone(),
+                    file_name: media.file_name.clone(),
+                    caption: Some("légende corrigée".to_owned()),
+                },
+            },
+            &actor,
+        )
+        .await
+        .expect("update media");
+    assert_eq!(updated_media.revision, media.revision + 1);
+    assert_eq!(updated_media.caption.as_deref(), Some("légende corrigée"));
+    assert_eq!(updated_media.content_hash, media.content_hash);
+
+    let stale = harness
+        .application
+        .update_media(
+            genea_application::UpdateMedia {
+                id: media.id.clone(),
+                expected_revision: media.revision,
+                changes: genea_application::MediaMetadataChange {
+                    kind: media.kind.clone(),
+                    file_name: "ecrasement.jpg".to_owned(),
+                    caption: None,
+                },
+            },
+            &actor,
+        )
+        .await;
+    assert!(matches!(
+        stale,
+        Err(genea_application::ApplicationError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn purge_requires_archive_confirmation_revision_and_no_dependencies() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let person = harness
+        .application
+        .create_person(
+            NewPerson::simple("Personne À Purger").expect("command"),
+            &actor,
+        )
+        .await
+        .expect("create person");
+    harness
+        .application
+        .delete_person(
+            genea_application::DeletePerson {
+                id: person.id.clone(),
+                expected_revision: person.revision,
+            },
+            &actor,
+        )
+        .await
+        .expect("archive person");
+    let archived = harness
+        .store
+        .get_person(&person.id)
+        .await
+        .expect("raw get")
+        .expect("archived row");
+
+    let without_confirmation = harness
+        .application
+        .purge_entity(
+            genea_application::PurgeEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: archived.revision,
+                confirmation: "oui".to_owned(),
+            },
+            &actor,
+        )
+        .await;
+    assert!(matches!(
+        without_confirmation,
+        Err(genea_application::ApplicationError::InvalidInput(_))
+    ));
+
+    let stale = harness
+        .application
+        .purge_entity(
+            genea_application::PurgeEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: person.revision,
+                confirmation: "PURGER".to_owned(),
+            },
+            &actor,
+        )
+        .await;
+    assert!(matches!(
+        stale,
+        Err(genea_application::ApplicationError::Conflict(_))
+    ));
+
+    harness
+        .application
+        .purge_entity(
+            genea_application::PurgeEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: archived.revision,
+                confirmation: "PURGER".to_owned(),
+            },
+            &actor,
+        )
+        .await
+        .expect("purge unreferenced archived person");
+    assert!(
+        harness
+            .store
+            .get_person(&person.id)
+            .await
+            .expect("raw get")
+            .is_none()
+    );
+    let audit = harness
+        .store
+        .audit_for(EntityKind::Person, person.id.as_str())
+        .await
+        .expect("audit");
+    assert!(audit.iter().any(|entry| entry.action == "person.purge"));
+}
+
+#[tokio::test]
+async fn purge_is_blocked_by_dependencies_and_removes_unshared_media_bytes() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let demo = seed_demo(&harness.application).await.expect("seed demo");
+    let root = harness
+        .store
+        .get_person(&demo.root)
+        .await
+        .expect("raw get")
+        .expect("root");
+    harness
+        .application
+        .archive_entity(
+            genea_application::ArchiveEntity {
+                kind: EntityKind::Person,
+                id: demo.root.to_string(),
+                expected_revision: root.revision,
+                reason: Some("test purge".to_owned()),
+            },
+            &actor,
+        )
+        .await
+        .expect("archive referenced person");
+    let archived_root = harness
+        .store
+        .get_person(&demo.root)
+        .await
+        .expect("raw get")
+        .expect("archived root");
+    let blocked = harness
+        .application
+        .purge_entity(
+            genea_application::PurgeEntity {
+                kind: EntityKind::Person,
+                id: demo.root.to_string(),
+                expected_revision: archived_root.revision,
+                confirmation: "PURGER".to_owned(),
+            },
+            &actor,
+        )
+        .await;
+    assert!(matches!(
+        blocked,
+        Err(genea_application::ApplicationError::Conflict(_))
+    ));
+    assert!(
+        harness
+            .store
+            .get_person(&demo.root)
+            .await
+            .expect("raw get")
+            .is_some(),
+        "blocked purge must not remove the row"
+    );
+
+    let media = harness
+        .store
+        .get_media(&demo.media)
+        .await
+        .expect("raw media")
+        .expect("media");
+    harness
+        .application
+        .archive_entity(
+            genea_application::ArchiveEntity {
+                kind: EntityKind::Media,
+                id: demo.media.to_string(),
+                expected_revision: media.revision,
+                reason: None,
+            },
+            &actor,
+        )
+        .await
+        .expect("archive media");
+    let archived_media = harness
+        .store
+        .get_media(&demo.media)
+        .await
+        .expect("raw media")
+        .expect("archived media");
+    harness
+        .application
+        .purge_entity(
+            genea_application::PurgeEntity {
+                kind: EntityKind::Media,
+                id: demo.media.to_string(),
+                expected_revision: archived_media.revision,
+                confirmation: "PURGER".to_owned(),
+            },
+            &actor,
+        )
+        .await
+        .expect("purge media");
+    assert!(
+        harness
+            .store
+            .get_media(&demo.media)
+            .await
+            .expect("raw media")
+            .is_none()
+    );
+    assert!(
+        !harness
+            .media
+            .exists(&media.storage_key)
+            .await
+            .expect("media exists check"),
+        "unshared media bytes must be removed after purge"
+    );
+}
+
+#[tokio::test]
+async fn purging_a_target_removes_media_links_without_deleting_the_media() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let person = harness
+        .application
+        .create_person(
+            NewPerson::simple("Personne Avec Portrait").expect("command"),
+            &actor,
+        )
+        .await
+        .expect("create person");
+    let media = harness
+        .application
+        .add_media(
+            genea_application::NewMedia {
+                kind: genea_domain::MediaKind::Photograph,
+                file_name: "portrait.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                bytes: b"\x89PNG\r\n\x1a\nportrait de test".to_vec(),
+                caption: None,
+                targets: vec![genea_domain::MediaTarget::Person(person.id.clone())],
+            },
+            &actor,
+        )
+        .await
+        .expect("add media");
+    assert_eq!(
+        harness
+            .store
+            .targets_for_media(&media.id)
+            .await
+            .expect("targets")
+            .len(),
+        1
+    );
+
+    harness
+        .application
+        .archive_entity(
+            genea_application::ArchiveEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: person.revision,
+                reason: None,
+            },
+            &actor,
+        )
+        .await
+        .expect("archive person");
+    let archived = harness
+        .store
+        .get_person(&person.id)
+        .await
+        .expect("raw get")
+        .expect("archived person");
+    harness
+        .application
+        .purge_entity(
+            genea_application::PurgeEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: archived.revision,
+                confirmation: "PURGER".to_owned(),
+            },
+            &actor,
+        )
+        .await
+        .expect("purge person");
+
+    assert!(
+        harness
+            .store
+            .get_media(&media.id)
+            .await
+            .expect("media row")
+            .is_some(),
+        "the media itself must survive the purge of one target"
+    );
+    assert!(
+        harness
+            .store
+            .targets_for_media(&media.id)
+            .await
+            .expect("targets")
+            .is_empty(),
+        "the link to the purged target must be removed atomically"
+    );
+    assert!(
+        harness
+            .media
+            .exists(&media.storage_key)
+            .await
+            .expect("media exists check"),
+        "bytes must survive because the media row itself was not purged"
+    );
+}

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DomainError;
 use crate::ids::{AssertionId, EventId, MediaId, PersonId, RelationshipId, SourceId};
-use crate::validate_required_text;
+use crate::{validate_optional_text, validate_required_text};
 
 /// What an assertion is about.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -132,6 +132,13 @@ pub struct Assertion {
     pub author: Option<String>,
     /// Optional confidence, 1..=100. Not a substitute for status.
     pub confidence: Option<u8>,
+    /// Logical deletion timestamp. Archived entities are hidden from normal
+    /// application views but remain recoverable and auditable.
+    #[serde(default)]
+    pub archived_at: Option<DateTime<Utc>>,
+    /// Human-readable reason captured when the entity was archived.
+    #[serde(default)]
+    pub archive_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub revision: u32,
@@ -161,6 +168,8 @@ impl Assertion {
             source_ids,
             author,
             confidence,
+            archived_at: None,
+            archive_reason: None,
             created_at: now,
             updated_at: now,
             revision: 1,
@@ -196,6 +205,7 @@ impl Assertion {
                 "assertion confidence must be between 1 and 100",
             ));
         }
+        validate_optional_text("archive reason", self.archive_reason.as_deref())?;
         Ok(())
     }
 

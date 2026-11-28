@@ -38,6 +38,11 @@ Recommandations :
 - chiffrer les sauvegardes avant de les déplacer ;
 - traiter `genea export` et `genea backup` comme des copies sensibles.
 
+La suppression ordinaire est un archivage logique restaurable. La purge
+physique exige une confirmation textuelle et supprime la ligne de la base
+actuelle, mais elle ne réécrit pas les sauvegardes, exports ou copies déjà
+créés : ces fichiers peuvent toujours contenir la donnée purgée.
+
 Le fichier `genea.toml` ne contient aucun secret. La clé d'API est lue dans la
 variable d'environnement nommée par `ai.api_key_env`. Elle n'est jamais écrite
 dans la base, dans l'export ou dans les journaux.
@@ -304,10 +309,10 @@ au compte.
 
 ## Limites factuelles
 
-- Pas de chiffrement au repos, ni de base chiffrée, ni de coffre de clés.
+- Pas de chiffrement au repos, ni de base chiffrée, ni de coffre de clés. Pour la beta, la protection recommandée est le chiffrement de disque du système (BitLocker, FileVault ou LUKS) ; un prototype de chiffrement applicatif doit précéder toute promesse de chiffrement intégré.
 - Pas d'authentification HTTP ; tout processus local peut lire l'interface et
   le jeton d'écriture. Le jeton n'est pas un contrôle d'accès.
-- Pas de bac à sable pour les extensions approuvées.
+- Pas de bac à sable pour les extensions approuvées ; elles sont donc expérimentales, désactivées par défaut et hors du parcours grand public.
 - Pas de signature ni de vérification d'intégrité des manifestes.
 - Pas d’authentification par compte ni de verrouillage de compte. Les écritures web ont une limitation de débit locale en mémoire (120 requêtes/minute, dont 12 tours de chat/minute), suffisante contre les boucles et la force brute simple mais pas contre un processus local déjà autorisé.
 - Pas de politique de rétention ou d'effacement automatique des conversations.
@@ -329,5 +334,5 @@ au compte.
   autorisés ; changez `base_url` avec la même prudence.
 
 Signaler une vulnérabilité : la politique publique de divulgation est décrite
-dans [`SECURITY.md`](../SECURITY.md). Ne publiez jamais de données
+dans [`SECURITY.md`](../SECURITY.md) : signalement privé via l’onglet Security de <https://github.com/elaugier/genea>. Ne publiez jamais de données
 généalogiques réelles dans un rapport ou une reproduction.

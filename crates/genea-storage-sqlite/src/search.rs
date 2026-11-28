@@ -31,29 +31,39 @@ pub fn run(connection: &Connection, request: &SearchRequest) -> Result<Page<Sear
             EntityKind::Person => branches.push(
                 "SELECT 'person' AS kind, id, primary_name AS title,
                         COALESCE(sex, '') AS snippet, 1 AS rank
-                 FROM people WHERE search_text LIKE ?1 ESCAPE '\\'",
+                 FROM people WHERE archived_at IS NULL AND search_text LIKE ?1 ESCAPE '\\'",
             ),
             EntityKind::Event => branches.push(
                 "SELECT 'event' AS kind, id, kind || ' ' || COALESCE(date_sort, '') AS title,
                         COALESCE(place_text, '') AS snippet, 2 AS rank
-                 FROM events WHERE search_text LIKE ?1 ESCAPE '\\'",
+                 FROM events e WHERE e.archived_at IS NULL AND search_text LIKE ?1 ESCAPE '\\'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM event_participants ep
+                       JOIN people p ON p.id = ep.person_id
+                       WHERE ep.event_id = e.id AND p.archived_at IS NOT NULL
+                   )",
             ),
             EntityKind::Relationship => branches.push(
                 "SELECT 'relationship' AS kind, id, kind AS title, '' AS snippet, 3 AS rank
-                 FROM relationships WHERE search_text LIKE ?1 ESCAPE '\\'",
+                 FROM relationships r WHERE r.archived_at IS NULL AND search_text LIKE ?1 ESCAPE '\\'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM relationship_participants rp
+                       JOIN people p ON p.id = rp.person_id
+                       WHERE rp.relationship_id = r.id AND p.archived_at IS NOT NULL
+                   )",
             ),
             EntityKind::Source => branches.push(
                 "SELECT 'source' AS kind, id, title, kind AS snippet, 4 AS rank
-                 FROM sources WHERE search_text LIKE ?1 ESCAPE '\\'",
+                 FROM sources WHERE archived_at IS NULL AND search_text LIKE ?1 ESCAPE '\\'",
             ),
             EntityKind::Assertion => branches.push(
                 "SELECT 'assertion' AS kind, id, subject_kind || ' ' || subject_id AS title,
                         status AS snippet, 5 AS rank
-                 FROM assertions WHERE search_text LIKE ?1 ESCAPE '\\'",
+                 FROM assertions WHERE archived_at IS NULL AND search_text LIKE ?1 ESCAPE '\\'",
             ),
             EntityKind::Media => branches.push(
                 "SELECT 'media' AS kind, id, file_name AS title, mime_type AS snippet, 6 AS rank
-                 FROM media WHERE search_text LIKE ?1 ESCAPE '\\'",
+                 FROM media WHERE archived_at IS NULL AND search_text LIKE ?1 ESCAPE '\\'",
             ),
             EntityKind::Conversation | EntityKind::Proposal | EntityKind::Extension => {}
         }

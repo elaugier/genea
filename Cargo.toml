@@ -25,6 +25,7 @@ rust-version = "1.88"
 license = "MIT"
 authors = ["The genea contributors"]
 description = "Conversation-first, local-first genealogy application"
+repository = "https://github.com/elaugier/genea"
 
 [workspace.dependencies]
 anyhow = "1.0"

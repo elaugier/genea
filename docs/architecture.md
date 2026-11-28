@@ -152,10 +152,12 @@ permet :
 - une lecture/écriture atomique de l'entité complète ;
 - des migrations explicites, sans reconstruire tout le modèle relationnel.
 
-Le schéma v1 contient : `people`, `person_names`, `events`,
+Le schéma initial contient : `people`, `person_names`, `events`,
 `event_participants`, `relationships`, `relationship_participants`, `sources`,
 `assertions`, `assertion_sources`, `media`, `media_links`, `audit_log`,
-`conversations`, `messages`, `proposals`, `schema_migrations`.
+`conversations`, `messages`, `proposals`, `schema_migrations`. La migration v2
+ajoute `archived_at` et `archive_reason` aux six tables d'entités afin de
+matérialiser la corbeille sans casser les clés étrangères.
 
 ### Transactions et concurrence
 
@@ -166,8 +168,11 @@ Le schéma v1 contient : `people`, `person_names`, `events`,
 - SQLite est configuré en WAL, `foreign_keys = ON`, `synchronous = NORMAL`.
 - Chaque entité porte une `revision` monotone. Les mises à jour fournissent
   `expected_revision` ; une valeur obsolète renvoie un conflit.
-- Les suppressions sont des opérations explicites du dépôt, mais la CLI et les
-  interfaces n'exposent pas encore de suppression générale.
+- La suppression ordinaire est un archivage logique audité. La purge physique
+  est séparée : elle exige une entité déjà archivée, la révision exacte, la
+  confirmation textuelle `PURGER` et l'absence de dépendances structurelles.
+  Les liens de médias pointant vers la cible purgée sont retirés dans la même
+  transaction.
 
 ### Audit et provenance
 
@@ -212,8 +217,10 @@ sont déterministes (`gedcom-<xref>`, puis `gedcom-e<n>`, `gedcom-r<n>` et
 `gedcom-a<n>`), `--dry-run` affiche l'analyse sans écrire et
 `--skip-existing` ignore les enregistrements déjà présents.
 
-L'export produit du GEDCOM 5.5.1 pour le même sous-ensemble : noms, sexe,
-notes, événements, filiations, unions, sources et citations. Les éléments sans
+L'export produit du GEDCOM 5.5.1 pour l'espace de travail actif — la
+corbeille et les dépendances masquées sont exclues — et pour le même
+sous-ensemble : noms, sexe, notes, événements, filiations, unions, sources et
+citations. Les éléments sans
 équivalent (relations de fratrie, médias, genres de noms, statuts d'assertion)
 sont signalés par des avertissements. Le sous-ensemble exact et les limites
 sont documentés dans le [`README`](../README.md#import-gedcom).

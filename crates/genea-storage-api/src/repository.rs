@@ -19,33 +19,55 @@ pub enum WriteOp {
         person: Person,
         expected_revision: u32,
     },
-    DeletePerson(PersonId),
+    DeletePerson {
+        id: PersonId,
+        expected_revision: u32,
+    },
     InsertEvent(Event),
     UpdateEvent {
         event: Event,
         expected_revision: u32,
     },
-    DeleteEvent(EventId),
+    DeleteEvent {
+        id: EventId,
+        expected_revision: u32,
+    },
     InsertRelationship(Relationship),
     UpdateRelationship {
         relationship: Relationship,
         expected_revision: u32,
     },
-    DeleteRelationship(RelationshipId),
+    DeleteRelationship {
+        id: RelationshipId,
+        expected_revision: u32,
+    },
     InsertSource(Source),
     UpdateSource {
         source: Source,
         expected_revision: u32,
     },
-    DeleteSource(SourceId),
+    DeleteSource {
+        id: SourceId,
+        expected_revision: u32,
+    },
     InsertAssertion(Assertion),
     UpdateAssertion {
         assertion: Assertion,
         expected_revision: u32,
     },
-    DeleteAssertion(AssertionId),
+    DeleteAssertion {
+        id: AssertionId,
+        expected_revision: u32,
+    },
     InsertMedia(Media),
-    DeleteMedia(MediaId),
+    UpdateMedia {
+        media: Media,
+        expected_revision: u32,
+    },
+    DeleteMedia {
+        id: MediaId,
+        expected_revision: u32,
+    },
     LinkMedia {
         media_id: MediaId,
         target: MediaTarget,
@@ -157,6 +179,21 @@ pub struct StoreStats {
     pub schema_version: u32,
 }
 
+/// Summary of an entity hidden in the logical trash/archive.
+///
+/// The complete entity remains in its normal table and can still be fetched by
+/// identifier. This summary is intentionally small so the trash can be listed
+/// across all entity kinds without exposing a union of incompatible payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedEntity {
+    pub kind: EntityKind,
+    pub id: String,
+    pub title: String,
+    pub archived_at: DateTime<Utc>,
+    pub archive_reason: Option<String>,
+    pub revision: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecord {
     pub id: i64,
@@ -166,6 +203,19 @@ pub struct AuditRecord {
     pub entity_kind: EntityKind,
     pub entity_id: String,
     pub details: serde_json::Value,
+}
+
+/// Complete structured snapshot used by exports. Unlike normal list methods,
+/// it deliberately includes archived rows and dependent rows hidden from the
+/// active workspace, so exporting cannot silently discard recoverable data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreSnapshot {
+    pub people: Vec<Person>,
+    pub events: Vec<Event>,
+    pub relationships: Vec<Relationship>,
+    pub sources: Vec<Source>,
+    pub assertions: Vec<Assertion>,
+    pub media: Vec<Media>,
 }
 
 /// Contract for structured genealogical storage.
@@ -212,6 +262,12 @@ pub trait GenealogyRepository: Send + Sync {
     async fn list_media(&self, page: PageRequest) -> Result<Page<Media>>;
     async fn media_for_target(&self, target: &MediaTarget) -> Result<Vec<Media>>;
     async fn targets_for_media(&self, media: &MediaId) -> Result<Vec<MediaTarget>>;
+
+    /// Lists entities hidden in the logical trash, newest archive first.
+    async fn list_archived(&self, page: PageRequest) -> Result<Page<ArchivedEntity>>;
+
+    /// Complete unfiltered structured snapshot for portable exports.
+    async fn snapshot(&self) -> Result<StoreSnapshot>;
 
     async fn recent_audit(&self, limit: u32) -> Result<Vec<AuditRecord>>;
     async fn audit_for(&self, kind: EntityKind, id: &str) -> Result<Vec<AuditRecord>>;

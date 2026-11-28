@@ -1,7 +1,7 @@
 use genea_domain::{
-    AssertionStatus, EventKind, EventParticipant, GenealogicalDate, MediaKind, MediaTarget,
-    NameKind, PersonName, Place, RelationshipKind, RelationshipParticipant, Sex, SourceKind,
-    SubjectRef,
+    AssertionStatus, EntityKind, EventKind, EventParticipant, GenealogicalDate, MediaKind,
+    MediaTarget, NameKind, PersonName, Place, RelationshipKind, RelationshipParticipant, Sex,
+    SourceKind, SubjectRef,
 };
 use serde::{Deserialize, Serialize};
 
@@ -159,6 +159,91 @@ pub struct StagedMedia {
     pub targets: Vec<MediaTarget>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdatePerson {
+    pub id: genea_domain::PersonId,
+    pub expected_revision: u32,
+    pub changes: NewPerson,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletePerson {
+    pub id: genea_domain::PersonId,
+    pub expected_revision: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateEvent {
+    pub id: genea_domain::EventId,
+    pub expected_revision: u32,
+    pub changes: NewEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateRelationship {
+    pub id: genea_domain::RelationshipId,
+    pub expected_revision: u32,
+    pub changes: NewRelationship,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSource {
+    pub id: genea_domain::SourceId,
+    pub expected_revision: u32,
+    pub changes: NewSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAssertion {
+    pub id: genea_domain::AssertionId,
+    pub expected_revision: u32,
+    pub changes: NewAssertion,
+}
+
+/// Mutable metadata of a media record. Bytes, hash, MIME type and storage key
+/// are immutable: changing the content means proposing a new media object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaMetadataChange {
+    pub kind: MediaKind,
+    pub file_name: String,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateMedia {
+    pub id: genea_domain::MediaId,
+    pub expected_revision: u32,
+    pub changes: MediaMetadataChange,
+}
+
+/// Logical deletion. The row is retained with its dependencies intact, hidden
+/// from normal views, and can be restored until an explicit purge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveEntity {
+    pub kind: EntityKind,
+    pub id: String,
+    pub expected_revision: u32,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreEntity {
+    pub kind: EntityKind,
+    pub id: String,
+    pub expected_revision: u32,
+}
+
+/// Irreversible physical deletion of an already archived entity. The exact
+/// confirmation word is part of the command so a proposal cannot become a
+/// purge merely by being edited or accepted accidentally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeEntity {
+    pub kind: EntityKind,
+    pub id: String,
+    pub expected_revision: u32,
+    pub confirmation: String,
+}
+
 /// A mutation proposed by the AI (or an extension) and subject to explicit
 /// human confirmation before it reaches application services.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,6 +255,18 @@ pub enum ProposedMutation {
     CreateSource(NewSource),
     CreateAssertion(NewAssertion),
     CreateMedia(StagedMedia),
+    UpdatePerson(UpdatePerson),
+    UpdateEvent(UpdateEvent),
+    UpdateRelationship(UpdateRelationship),
+    UpdateSource(UpdateSource),
+    UpdateAssertion(UpdateAssertion),
+    UpdateMedia(UpdateMedia),
+    ArchiveEntity(ArchiveEntity),
+    RestoreEntity(RestoreEntity),
+    PurgeEntity(PurgeEntity),
+    /// Pre-archive compatibility alias. Accepting it archives the person; it
+    /// no longer performs a hard database deletion.
+    DeletePerson(DeletePerson),
 }
 
 impl ProposedMutation {
@@ -201,6 +298,41 @@ impl ProposedMutation {
             Self::CreateMedia(command) => {
                 format!("Associer le média « {} »", command.file_name)
             }
+            Self::UpdatePerson(command) => format!(
+                "Modifier la personne « {} »",
+                command
+                    .changes
+                    .names
+                    .first()
+                    .map_or(command.id.as_str(), |name| name.value.as_str())
+            ),
+            Self::UpdateEvent(command) => {
+                format!("Modifier l’événement {}", command.id)
+            }
+            Self::UpdateRelationship(command) => {
+                format!("Modifier la relation {}", command.id)
+            }
+            Self::UpdateSource(command) => {
+                format!("Modifier la source « {} »", command.changes.title)
+            }
+            Self::UpdateAssertion(command) => {
+                format!("Modifier l’assertion {}", command.id)
+            }
+            Self::UpdateMedia(command) => {
+                format!("Modifier le média « {} »", command.changes.file_name)
+            }
+            Self::ArchiveEntity(command) => {
+                format!("Archiver {} {}", command.kind, command.id)
+            }
+            Self::RestoreEntity(command) => {
+                format!("Restaurer {} {}", command.kind, command.id)
+            }
+            Self::PurgeEntity(command) => {
+                format!("Purger définitivement {} {}", command.kind, command.id)
+            }
+            Self::DeletePerson(command) => {
+                format!("Archiver la personne {}", command.id)
+            }
         }
     }
 
@@ -213,6 +345,16 @@ impl ProposedMutation {
             Self::CreateSource(_) => "create_source",
             Self::CreateAssertion(_) => "create_assertion",
             Self::CreateMedia(_) => "create_media",
+            Self::UpdatePerson(_) => "update_person",
+            Self::UpdateEvent(_) => "update_event",
+            Self::UpdateRelationship(_) => "update_relationship",
+            Self::UpdateSource(_) => "update_source",
+            Self::UpdateAssertion(_) => "update_assertion",
+            Self::UpdateMedia(_) => "update_media",
+            Self::ArchiveEntity(_) => "archive_entity",
+            Self::RestoreEntity(_) => "restore_entity",
+            Self::PurgeEntity(_) => "purge_entity",
+            Self::DeletePerson(_) => "delete_person",
         }
     }
 }

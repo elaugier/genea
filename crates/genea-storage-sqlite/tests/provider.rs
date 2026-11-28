@@ -182,3 +182,94 @@ async fn backup_creates_a_readable_database() {
         0
     );
 }
+
+#[tokio::test]
+async fn archived_rows_are_hidden_from_active_reads_but_present_in_snapshot() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    store.migrate().await.expect("migrate");
+    let id = PersonId::new("archived-person").expect("id");
+    let person = Person::new(
+        id.clone(),
+        vec![PersonName::simple("Personne Archivée").expect("name")],
+        None,
+        None,
+        now(),
+    )
+    .expect("person");
+    let mut batch = WriteBatch::new();
+    batch.push(WriteOp::InsertPerson(person));
+    store.commit(batch).await.expect("insert");
+
+    let mut archived = store.get_person(&id).await.expect("get").expect("person");
+    archived.archived_at = Some(now());
+    archived.archive_reason = Some("test".to_owned());
+    archived.touch(now());
+    let mut batch = WriteBatch::new();
+    batch.push(WriteOp::UpdatePerson {
+        person: archived,
+        expected_revision: 1,
+    });
+    store.commit(batch).await.expect("archive update");
+
+    let active = store
+        .list_people(&PersonFilter::default(), PageRequest::first(10))
+        .await
+        .expect("active list");
+    assert_eq!(active.total, 0);
+    assert_eq!(store.count_people().await.expect("count"), 0);
+    assert!(
+        store
+            .get_person(&id)
+            .await
+            .expect("raw get")
+            .expect("archived row")
+            .archived_at
+            .is_some()
+    );
+
+    let trash = store
+        .list_archived(PageRequest::first(10))
+        .await
+        .expect("trash");
+    assert_eq!(trash.total, 1);
+    assert_eq!(trash.items[0].id, id.to_string());
+    assert_eq!(trash.items[0].archive_reason.as_deref(), Some("test"));
+
+    let snapshot = store.snapshot().await.expect("snapshot");
+    assert_eq!(snapshot.people.len(), 1);
+    assert!(snapshot.people[0].archived_at.is_some());
+}
+
+#[tokio::test]
+async fn physical_delete_requires_the_exact_revision() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    store.migrate().await.expect("migrate");
+    let id = PersonId::new("revisioned-delete-person").expect("id");
+    let person = Person::new(
+        id.clone(),
+        vec![PersonName::simple("Personne Révisionnée").expect("name")],
+        None,
+        None,
+        now(),
+    )
+    .expect("person");
+    let mut batch = WriteBatch::new();
+    batch.push(WriteOp::InsertPerson(person));
+    store.commit(batch).await.expect("insert");
+
+    let mut stale = WriteBatch::new();
+    stale.push(WriteOp::DeletePerson {
+        id: id.clone(),
+        expected_revision: 99,
+    });
+    assert!(store.commit(stale).await.is_err());
+    assert!(store.get_person(&id).await.expect("get").is_some());
+
+    let mut current = WriteBatch::new();
+    current.push(WriteOp::DeletePerson {
+        id: id.clone(),
+        expected_revision: 1,
+    });
+    store.commit(current).await.expect("delete at revision");
+    assert!(store.get_person(&id).await.expect("get").is_none());
+}

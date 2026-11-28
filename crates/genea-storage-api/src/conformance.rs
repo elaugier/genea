@@ -415,8 +415,17 @@ pub async fn run_repository_conformance(
     ensure(stats.media == 1, "stats.media must be accurate")?;
 
     // The database must refuse to orphan a relationship participant.
+    let p1_revision = repo
+        .get_person(&p1)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|person| person.revision)
+        .ok_or_else(|| "person p1 must exist before delete conformance".to_owned())?;
     let mut delete_batch = WriteBatch::new();
-    delete_batch.push(WriteOp::DeletePerson(p1.clone()));
+    delete_batch.push(WriteOp::DeletePerson {
+        id: p1.clone(),
+        expected_revision: p1_revision,
+    });
     delete_batch.audit(audit(
         "test",
         "person.delete",

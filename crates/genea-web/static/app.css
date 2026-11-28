@@ -716,3 +716,61 @@ pre {
 @media (max-width: 60rem) {
   .chat-form { grid-template-columns: 1fr; }
 }
+
+.entry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin-top: 0.45rem;
+}
+
+.inline-editor {
+  display: inline-block;
+  max-width: 100%;
+}
+
+.inline-editor > summary {
+  display: inline-block;
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 0.86rem;
+  list-style-position: inside;
+}
+
+.inline-editor[open] {
+  display: block;
+  margin-top: 0.35rem;
+}
+
+.inline-form {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0.5rem 0;
+  padding: 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.inline-form label {
+  display: grid;
+  gap: 0.2rem;
+  font-size: 0.84rem;
+}
+
+.inline-form input,
+.inline-form textarea,
+.inline-form select {
+  font: inherit;
+  padding: 0.42rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: inherit;
+}
+
+.btn-small {
+  padding: 0.28rem 0.5rem;
+  font-size: 0.8rem;
+}

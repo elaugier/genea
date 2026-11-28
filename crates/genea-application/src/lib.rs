@@ -21,8 +21,9 @@ pub mod ui;
 pub use actor::Actor;
 pub use clock::{Clock, IdGenerator, SequenceIdGenerator, SystemClock, UuidGenerator};
 pub use commands::{
-    NewAssertion, NewEvent, NewMedia, NewPerson, NewRelationship, NewSource, ProposedMutation,
-    StagedMedia,
+    ArchiveEntity, DeletePerson, MediaMetadataChange, NewAssertion, NewEvent, NewMedia, NewPerson,
+    NewRelationship, NewSource, ProposedMutation, PurgeEntity, RestoreEntity, StagedMedia,
+    UpdateAssertion, UpdateEvent, UpdateMedia, UpdatePerson, UpdateRelationship, UpdateSource,
 };
 pub use error::{AppResult, ApplicationError};
 pub use gedcom::{GedcomError, GedcomStats, ImportReport, ParsedGedcom, parse as parse_gedcom};

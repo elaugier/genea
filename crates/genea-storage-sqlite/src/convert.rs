@@ -82,6 +82,25 @@ pub fn db_error(error: rusqlite::Error) -> StorageError {
     }
 }
 
+pub fn load_all_json<T: DeserializeOwned>(
+    connection: &Connection,
+    sql: &str,
+    kind: &'static str,
+) -> Result<Vec<T>> {
+    let mut statement = connection.prepare(sql).map_err(db_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(db_error)?;
+    let mut items = Vec::new();
+    for row in rows {
+        let payload = row.map_err(db_error)?;
+        items.push(parse_json(&payload).map_err(|error| {
+            StorageError::Serialization(format!("invalid {kind} payload: {error}"))
+        })?);
+    }
+    Ok(items)
+}
+
 pub fn load_json<T: DeserializeOwned>(
     connection: &Connection,
     sql: &str,

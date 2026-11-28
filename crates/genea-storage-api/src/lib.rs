@@ -22,7 +22,7 @@ pub use media::{EmbeddingHit, EmbeddingStore, MediaStore, PutMedia, StoredObject
 pub use page::{Page, PageRequest};
 pub use proposal::{Proposal, ProposalStatus, ProposalStore};
 pub use repository::{
-    AuditEntry, AuditRecord, EventFilter, GenealogyRepository, PersonFilter, StoreStats,
-    WriteBatch, WriteOp,
+    ArchivedEntity, AuditEntry, AuditRecord, EventFilter, GenealogyRepository, PersonFilter,
+    StoreSnapshot, StoreStats, WriteBatch, WriteOp,
 };
 pub use search::{SearchHit, SearchProvider, SearchRequest};

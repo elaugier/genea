@@ -30,6 +30,7 @@
       <button class="nav-item" data-view="chat" type="button">Assistant</button>
       <button class="nav-item" data-view="sources" type="button">Sources</button>
       <button class="nav-item" data-view="proposals" type="button">Propositions <span id="proposal-count" class="badge" hidden></span></button>
+      <button class="nav-item" data-view="trash" type="button">Corbeille</button>
       <button class="nav-item" data-view="audit" type="button">Journal d’audit</button>
       <div class="sidebar-note">
         <p>Les écritures passent <strong>toujours</strong> par une proposition.</p>
@@ -341,6 +342,14 @@
         </form>
         <datalist id="people-options"></datalist>
         <div id="proposals" class="cards"></div>
+      </section>
+
+      <section id="view-trash" class="view" aria-labelledby="trash-title" hidden>
+        <div class="view-head">
+          <h2 id="trash-title">Corbeille</h2>
+          <p class="muted">Les suppressions ordinaires sont logiques et restaurables. La purge physique est une action séparée, explicitement confirmée.</p>
+        </div>
+        <div id="trash" class="cards"></div>
       </section>
 
       <section id="view-audit" class="view" aria-labelledby="audit-title" hidden>

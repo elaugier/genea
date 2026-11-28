@@ -35,11 +35,15 @@ cette section devra indiquer les versions maintenues et la durée du support.
 Ne publiez pas de données généalogiques réelles, de clés d'API ou de fichiers
 personnels dans un rapport public.
 
-Pour l'instant, aucune adresse de divulgation dédiée n'est configurée dans ce
-dépôt. Avant publication publique, le mainteneur doit ajouter ici une adresse
-ou un formulaire de contact sécurité. En attendant, ouvrez un rapport privé par
-le canal de sécurité de la plateforme d'hébergement si elle en propose un, ou
-contactez directement le mainteneur.
+Le canal officiel est le mécanisme de signalement privé de GitHub :
+
+1. ouvrez <https://github.com/elaugier/genea/security> ;
+2. choisissez « Report a vulnerability » / « Signaler une vulnérabilité » ;
+3. décrivez le problème dans le formulaire privé.
+
+Si le bouton n'est pas visible, le mainteneur doit activer *Private
+vulnerability reporting* dans les paramètres de sécurité du dépôt. N'utilisez
+pas une issue publique pour une vulnérabilité non corrigée.
 
 Un bon rapport contient :
 
@@ -51,6 +55,8 @@ Un bon rapport contient :
 
 ## Réponse
 
-Le mainteneur devrait accuser réception, évaluer l'impact, préparer un correctif
-et coordonner la publication avec le rapporteur. Les délais précis doivent être
-définis lorsque le canal officiel sera configuré.
+Le mainteneur accuse réception, évalue l'impact, prépare un correctif et
+coordonne la publication avec le rapporteur. Objectif initial : accuser
+réception sous 7 jours et publier une première évaluation sous 30 jours, plus
+rapidement lorsque des données personnelles ou une exécution de code sont en
+cause.

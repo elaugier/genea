@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use genea_domain::EntityKind;
 use genea_storage_api::{
-    AuditRecord, Conversation, ConversationStore, EventFilter, GenealogyRepository, Message,
-    MessageRole, Page, PageRequest, PersonFilter, Proposal, ProposalStatus, ProposalStore, Result,
-    SearchHit, SearchProvider, SearchRequest, StorageError, StoreStats, WriteBatch,
+    ArchivedEntity, AuditRecord, Conversation, ConversationStore, EventFilter, GenealogyRepository,
+    Message, MessageRole, Page, PageRequest, PersonFilter, Proposal, ProposalStatus, ProposalStore,
+    Result, SearchHit, SearchProvider, SearchRequest, StorageError, StoreSnapshot, StoreStats,
+    WriteBatch,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tracing::{debug, info};
@@ -16,7 +17,10 @@ mod write;
 
 /// Versions are applied in order. Never edit an applied migration in place:
 /// add a new file and bump the version.
-const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_archive.sql")),
+];
 
 /// SQLite-backed store implementing the structured repository, conversation,
 /// proposal and search contracts.
@@ -241,7 +245,8 @@ impl GenealogyRepository for SqliteStore {
                     SELECT 1 FROM person_names n
                     WHERE n.person_id = p.id AND n.normalized LIKE ?1
                 ) OR p.search_text LIKE ?1)
-                AND (?2 IS NULL OR p.sex = ?2)";
+                AND (?2 IS NULL OR p.sex = ?2)
+                AND p.archived_at IS NULL";
             let total: u64 = connection
                 .query_row(
                     &format!("SELECT COUNT(*) FROM people p {where_clause}"),
@@ -281,7 +286,11 @@ impl GenealogyRepository for SqliteStore {
     async fn count_people(&self) -> Result<u64> {
         self.call(|connection| {
             connection
-                .query_row("SELECT COUNT(*) FROM people", [], crate::convert::count_row)
+                .query_row(
+                    "SELECT COUNT(*) FROM people WHERE archived_at IS NULL",
+                    [],
+                    crate::convert::count_row,
+                )
                 .map_err(convert::db_error)
         })
         .await
@@ -316,7 +325,13 @@ impl GenealogyRepository for SqliteStore {
                     WHERE ep.event_id = e.id AND ep.person_id = ?1
                 ))
                 AND (?2 IS NULL OR e.kind = ?2)
-                AND (?3 IS NULL OR e.search_text LIKE ?3)";
+                AND (?3 IS NULL OR e.search_text LIKE ?3)
+                AND e.archived_at IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM event_participants epa
+                    JOIN people pa ON pa.id = epa.person_id
+                    WHERE epa.event_id = e.id AND pa.archived_at IS NOT NULL
+                )";
             let total: u64 = connection
                 .query_row(
                     &format!("SELECT COUNT(*) FROM events e {where_clause}"),
@@ -393,15 +408,27 @@ impl GenealogyRepository for SqliteStore {
         self.call(move |connection| {
             let total: u64 = connection
                 .query_row(
-                    "SELECT COUNT(*) FROM relationships",
+                    "SELECT COUNT(*) FROM relationships r
+                     WHERE r.archived_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM relationship_participants rpa
+                         JOIN people pa ON pa.id = rpa.person_id
+                         WHERE rpa.relationship_id = r.id AND pa.archived_at IS NOT NULL
+                     )",
                     [],
                     crate::convert::count_row,
                 )
                 .map_err(convert::db_error)?;
             let mut statement = connection
                 .prepare(
-                    "SELECT payload FROM relationships
-                     ORDER BY created_at, id LIMIT ?1 OFFSET ?2",
+                    "SELECT r.payload FROM relationships r
+                     WHERE r.archived_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM relationship_participants rpa
+                         JOIN people pa ON pa.id = rpa.person_id
+                         WHERE rpa.relationship_id = r.id AND pa.archived_at IS NOT NULL
+                     )
+                     ORDER BY r.created_at, r.id LIMIT ?1 OFFSET ?2",
                 )
                 .map_err(convert::db_error)?;
             let rows = statement
@@ -432,7 +459,12 @@ impl GenealogyRepository for SqliteStore {
                 .query_row(
                     "SELECT COUNT(DISTINCT r.id) FROM relationships r
                      JOIN relationship_participants rp ON rp.relationship_id = r.id
-                     WHERE rp.person_id = ?1",
+                     WHERE rp.person_id = ?1 AND r.archived_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM relationship_participants rpa
+                         JOIN people pa ON pa.id = rpa.person_id
+                         WHERE rpa.relationship_id = r.id AND pa.archived_at IS NOT NULL
+                     )",
                     params![person],
                     crate::convert::count_row,
                 )
@@ -441,7 +473,12 @@ impl GenealogyRepository for SqliteStore {
                 .prepare(
                     "SELECT r.payload FROM relationships r
                      JOIN relationship_participants rp ON rp.relationship_id = r.id
-                     WHERE rp.person_id = ?1
+                     WHERE rp.person_id = ?1 AND r.archived_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM relationship_participants rpa
+                         JOIN people pa ON pa.id = rpa.person_id
+                         WHERE rpa.relationship_id = r.id AND pa.archived_at IS NOT NULL
+                     )
                      ORDER BY r.created_at, r.id LIMIT ?2 OFFSET ?3",
                 )
                 .map_err(convert::db_error)?;
@@ -482,7 +519,7 @@ impl GenealogyRepository for SqliteStore {
         self.call(move |connection| {
             let total: u64 = connection
                 .query_row(
-                    "SELECT COUNT(*) FROM sources",
+                    "SELECT COUNT(*) FROM sources WHERE archived_at IS NULL",
                     [],
                     crate::convert::count_row,
                 )
@@ -490,6 +527,7 @@ impl GenealogyRepository for SqliteStore {
             let mut statement = connection
                 .prepare(
                     "SELECT payload FROM sources
+                     WHERE archived_at IS NULL
                      ORDER BY title COLLATE NOCASE, id LIMIT ?1 OFFSET ?2",
                 )
                 .map_err(convert::db_error)?;
@@ -530,7 +568,7 @@ impl GenealogyRepository for SqliteStore {
         self.call(move |connection| {
             let total: u64 = connection
                 .query_row(
-                    "SELECT COUNT(*) FROM assertions",
+                    "SELECT COUNT(*) FROM assertions WHERE archived_at IS NULL",
                     [],
                     crate::convert::count_row,
                 )
@@ -538,6 +576,7 @@ impl GenealogyRepository for SqliteStore {
             let mut statement = connection
                 .prepare(
                     "SELECT payload FROM assertions
+                     WHERE archived_at IS NULL
                      ORDER BY created_at, id LIMIT ?1 OFFSET ?2",
                 )
                 .map_err(convert::db_error)?;
@@ -568,7 +607,7 @@ impl GenealogyRepository for SqliteStore {
             let mut statement = connection
                 .prepare(
                     "SELECT payload FROM assertions
-                     WHERE subject_kind = ?1 AND subject_id = ?2
+                     WHERE subject_kind = ?1 AND subject_id = ?2 AND archived_at IS NULL
                      ORDER BY created_at, id",
                 )
                 .map_err(convert::db_error)?;
@@ -596,7 +635,7 @@ impl GenealogyRepository for SqliteStore {
                 .prepare(
                     "SELECT a.payload FROM assertions a
                      JOIN assertion_sources s ON s.assertion_id = a.id
-                     WHERE s.source_id = ?1
+                     WHERE s.source_id = ?1 AND a.archived_at IS NULL
                      ORDER BY a.created_at, a.id",
                 )
                 .map_err(convert::db_error)?;
@@ -630,11 +669,16 @@ impl GenealogyRepository for SqliteStore {
     async fn list_media(&self, page: PageRequest) -> Result<Page<genea_domain::Media>> {
         self.call(move |connection| {
             let total: u64 = connection
-                .query_row("SELECT COUNT(*) FROM media", [], crate::convert::count_row)
+                .query_row(
+                    "SELECT COUNT(*) FROM media WHERE archived_at IS NULL",
+                    [],
+                    crate::convert::count_row,
+                )
                 .map_err(convert::db_error)?;
             let mut statement = connection
                 .prepare(
                     "SELECT payload FROM media
+                     WHERE archived_at IS NULL
                      ORDER BY created_at, id LIMIT ?1 OFFSET ?2",
                 )
                 .map_err(convert::db_error)?;
@@ -666,7 +710,7 @@ impl GenealogyRepository for SqliteStore {
                 .prepare(
                     "SELECT m.payload FROM media m
                      JOIN media_links l ON l.media_id = m.id
-                     WHERE l.target_kind = ?1 AND l.target_id = ?2
+                     WHERE l.target_kind = ?1 AND l.target_id = ?2 AND m.archived_at IS NULL
                      ORDER BY m.created_at, m.id",
                 )
                 .map_err(convert::db_error)?;
@@ -710,6 +754,132 @@ impl GenealogyRepository for SqliteStore {
                 );
             }
             Ok(items)
+        })
+        .await
+    }
+
+    async fn list_archived(&self, page: PageRequest) -> Result<Page<ArchivedEntity>> {
+        self.call(move |connection| {
+            const UNION: &str = "SELECT 'person' AS kind, id, primary_name AS title,
+                                        archived_at, archive_reason, revision
+                                 FROM people WHERE archived_at IS NOT NULL
+                                 UNION ALL
+                                 SELECT 'event' AS kind, id,
+                                        kind || ' ' || COALESCE(date_sort, '') AS title,
+                                        archived_at, archive_reason, revision
+                                 FROM events WHERE archived_at IS NOT NULL
+                                 UNION ALL
+                                 SELECT 'relationship' AS kind, id, kind AS title,
+                                        archived_at, archive_reason, revision
+                                 FROM relationships WHERE archived_at IS NOT NULL
+                                 UNION ALL
+                                 SELECT 'source' AS kind, id, title,
+                                        archived_at, archive_reason, revision
+                                 FROM sources WHERE archived_at IS NOT NULL
+                                 UNION ALL
+                                 SELECT 'assertion' AS kind, id,
+                                        subject_kind || ' ' || subject_id AS title,
+                                        archived_at, archive_reason, revision
+                                 FROM assertions WHERE archived_at IS NOT NULL
+                                 UNION ALL
+                                 SELECT 'media' AS kind, id, file_name AS title,
+                                        archived_at, archive_reason, revision
+                                 FROM media WHERE archived_at IS NOT NULL";
+            let total: u64 = connection
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM ({UNION})"),
+                    [],
+                    crate::convert::count_row,
+                )
+                .map_err(convert::db_error)?;
+            let mut statement = connection
+                .prepare(&format!(
+                    "SELECT kind, id, title, archived_at, archive_reason, revision
+                     FROM ({UNION})
+                     ORDER BY archived_at DESC, kind, id
+                     LIMIT ?1 OFFSET ?2"
+                ))
+                .map_err(convert::db_error)?;
+            let rows = statement
+                .query_map(
+                    params![i64::from(page.limit), i64::from(page.offset)],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, i64>(5)?,
+                        ))
+                    },
+                )
+                .map_err(convert::db_error)?;
+            let mut items = Vec::new();
+            for row in rows {
+                let (kind, id, title, archived_at, archive_reason, revision) =
+                    row.map_err(convert::db_error)?;
+                let kind = match kind.as_str() {
+                    "person" => EntityKind::Person,
+                    "event" => EntityKind::Event,
+                    "relationship" => EntityKind::Relationship,
+                    "source" => EntityKind::Source,
+                    "assertion" => EntityKind::Assertion,
+                    "media" => EntityKind::Media,
+                    other => {
+                        return Err(StorageError::invalid(format!(
+                            "archive returned unknown kind {other}"
+                        )));
+                    }
+                };
+                items.push(ArchivedEntity {
+                    kind,
+                    id,
+                    title,
+                    archived_at: convert::parse_time(&archived_at)?,
+                    archive_reason,
+                    revision: u32::try_from(revision).unwrap_or(u32::MAX),
+                });
+            }
+            Ok(Page::new(items, total, page))
+        })
+        .await
+    }
+
+    async fn snapshot(&self) -> Result<StoreSnapshot> {
+        self.call(|connection| {
+            Ok(StoreSnapshot {
+                people: convert::load_all_json(
+                    connection,
+                    "SELECT payload FROM people ORDER BY primary_name COLLATE NOCASE, id",
+                    "person",
+                )?,
+                events: convert::load_all_json(
+                    connection,
+                    "SELECT payload FROM events ORDER BY COALESCE(date_sort, '9999-99-99'), id",
+                    "event",
+                )?,
+                relationships: convert::load_all_json(
+                    connection,
+                    "SELECT payload FROM relationships ORDER BY created_at, id",
+                    "relationship",
+                )?,
+                sources: convert::load_all_json(
+                    connection,
+                    "SELECT payload FROM sources ORDER BY title COLLATE NOCASE, id",
+                    "source",
+                )?,
+                assertions: convert::load_all_json(
+                    connection,
+                    "SELECT payload FROM assertions ORDER BY created_at, id",
+                    "assertion",
+                )?,
+                media: convert::load_all_json(
+                    connection,
+                    "SELECT payload FROM media ORDER BY created_at, id",
+                    "media",
+                )?,
+            })
         })
         .await
     }
@@ -767,17 +937,50 @@ impl GenealogyRepository for SqliteStore {
                 media: 0,
                 schema_version: 0,
             };
+            stats.people = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM people WHERE archived_at IS NULL",
+                    [],
+                    crate::convert::count_row,
+                )
+                .map_err(convert::db_error)?;
+            // Counters describe the active workspace, not merely rows whose own
+            // archive flag is clear. Events and relationships involving an
+            // archived person are hidden everywhere else and must not be counted.
+            stats.events = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM events e
+                     WHERE e.archived_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM event_participants ep
+                         JOIN people p ON p.id = ep.person_id
+                         WHERE ep.event_id = e.id AND p.archived_at IS NOT NULL
+                     )",
+                    [],
+                    crate::convert::count_row,
+                )
+                .map_err(convert::db_error)?;
+            stats.relationships = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM relationships r
+                     WHERE r.archived_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM relationship_participants rp
+                         JOIN people p ON p.id = rp.person_id
+                         WHERE rp.relationship_id = r.id AND p.archived_at IS NOT NULL
+                     )",
+                    [],
+                    crate::convert::count_row,
+                )
+                .map_err(convert::db_error)?;
             for (field, table) in [
-                (&mut stats.people, "people"),
-                (&mut stats.events, "events"),
-                (&mut stats.relationships, "relationships"),
                 (&mut stats.sources, "sources"),
                 (&mut stats.assertions, "assertions"),
                 (&mut stats.media, "media"),
             ] {
                 *field = connection
                     .query_row(
-                        &format!("SELECT COUNT(*) FROM {table}"),
+                        &format!("SELECT COUNT(*) FROM {table} WHERE archived_at IS NULL"),
                         [],
                         crate::convert::count_row,
                     )

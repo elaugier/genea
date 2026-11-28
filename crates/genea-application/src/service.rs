@@ -5,24 +5,25 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use genea_domain::{
-    Assertion, AssertionId, AssertionStatus, EntityKind, Event, EventId, Media, MediaTarget,
-    Person, PersonId, RelationshipId, RelationshipKind, RelationshipRole, Source, SourceId,
-    SubjectRef,
+    Assertion, AssertionId, AssertionStatus, EntityKind, Event, EventId, Media, MediaId,
+    MediaTarget, Person, PersonId, Relationship, RelationshipId, RelationshipKind,
+    RelationshipRole, Source, SourceId, SubjectRef,
 };
 use genea_storage_api::{
     AuditEntry, Conversation, ConversationStore, GenealogyRepository, MediaStore, Message, Page,
     PageRequest, PersonFilter, Proposal, ProposalStatus, ProposalStore, SearchHit, SearchProvider,
-    StoreStats, WriteBatch, WriteOp,
+    StoreSnapshot, StoreStats, WriteBatch, WriteOp,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::actor::Actor;
 use crate::clock::{Clock, IdGenerator, SystemClock, UuidGenerator};
 use crate::commands::{
-    NewAssertion, NewEvent, NewMedia, NewPerson, NewRelationship, NewSource, ProposedMutation,
-    StagedMedia,
+    ArchiveEntity, DeletePerson, NewAssertion, NewEvent, NewMedia, NewPerson, NewRelationship,
+    NewSource, ProposedMutation, PurgeEntity, RestoreEntity, StagedMedia, UpdateAssertion,
+    UpdateEvent, UpdateMedia, UpdatePerson, UpdateRelationship, UpdateSource,
 };
 use crate::error::{AppResult, ApplicationError};
 use crate::gedcom::{ImportReport, ParsedGedcom};
@@ -43,6 +44,112 @@ const DEFAULT_PAGE: PageRequest = PageRequest {
 /// Longest ancestor/descendant path rendered by the MVP tree view.
 const DEFAULT_DEPTH: u32 = 3;
 const MAX_TREE_NODES: usize = 150;
+
+fn filter_export_to_active_workspace(bundle: &mut crate::service::ExportBundle) {
+    bundle.people.retain(|person| person.archived_at.is_none());
+    bundle.events.retain(|event| event.archived_at.is_none());
+    bundle
+        .relationships
+        .retain(|relationship| relationship.archived_at.is_none());
+    bundle.sources.retain(|source| source.archived_at.is_none());
+    bundle
+        .assertions
+        .retain(|assertion| assertion.archived_at.is_none());
+    bundle
+        .media
+        .retain(|entry| entry.media.archived_at.is_none());
+
+    let people: HashSet<String> = bundle
+        .people
+        .iter()
+        .map(|person| person.id.as_str().to_owned())
+        .collect();
+
+    // Mirror the active workspace semantics: rows depending on an archived
+    // person are hidden even though they remain recoverable in the database.
+    bundle.events.retain(|event| {
+        event
+            .participants
+            .iter()
+            .all(|participant| people.contains(participant.person_id.as_str()))
+    });
+    bundle.relationships.retain(|relationship| {
+        relationship
+            .participants
+            .iter()
+            .all(|participant| people.contains(participant.person_id.as_str()))
+    });
+
+    let events: HashSet<String> = bundle
+        .events
+        .iter()
+        .map(|event| event.id.as_str().to_owned())
+        .collect();
+    let relationships: HashSet<String> = bundle
+        .relationships
+        .iter()
+        .map(|relationship| relationship.id.as_str().to_owned())
+        .collect();
+    let sources: HashSet<String> = bundle
+        .sources
+        .iter()
+        .map(|source| source.id.as_str().to_owned())
+        .collect();
+    let active_media: HashSet<String> = bundle
+        .media
+        .iter()
+        .map(|entry| entry.media.id.as_str().to_owned())
+        .collect();
+
+    bundle.assertions.retain_mut(|assertion| {
+        assertion
+            .source_ids
+            .retain(|source_id| sources.contains(source_id.as_str()));
+        match &assertion.subject {
+            SubjectRef::Person(id) => people.contains(id.as_str()),
+            SubjectRef::Event(id) => events.contains(id.as_str()),
+            SubjectRef::Relationship(id) => relationships.contains(id.as_str()),
+            SubjectRef::Media(id) => active_media.contains(id.as_str()),
+        }
+    });
+    let assertions: HashSet<String> = bundle
+        .assertions
+        .iter()
+        .map(|assertion| assertion.id.as_str().to_owned())
+        .collect();
+
+    bundle.media.retain_mut(|entry| {
+        entry.targets.retain(|target| match target {
+            MediaTarget::Person(id) => people.contains(id.as_str()),
+            MediaTarget::Event(id) => events.contains(id.as_str()),
+            MediaTarget::Source(id) => sources.contains(id.as_str()),
+            MediaTarget::Assertion(id) => assertions.contains(id.as_str()),
+        });
+        !entry.targets.is_empty()
+    });
+}
+
+fn normalize_archive_reason(reason: Option<&str>) -> Option<String> {
+    reason
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned)
+}
+
+fn ensure_expected_revision(
+    actual: u32,
+    expected: u32,
+    kind: EntityKind,
+    id: &str,
+) -> AppResult<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ApplicationError::Conflict(format!(
+            "révision obsolète pour {kind} {id} : attendue {expected}, actuelle {actual}"
+        )))
+    }
+}
 
 pub struct Application {
     repository: Arc<dyn GenealogyRepository>,
@@ -161,8 +268,74 @@ impl Application {
         Ok(person)
     }
 
+    /// Updates the mutable identity fields of a person with optimistic
+    /// concurrency. Relationships, events, assertions and media are deliberately
+    /// untouched: they are separate historical claims.
+    pub async fn update_person(&self, command: UpdatePerson, actor: &Actor) -> AppResult<Person> {
+        let mut person = self.require_person(&command.id).await?;
+        if person.revision != command.expected_revision {
+            return Err(ApplicationError::Conflict(format!(
+                "révision obsolète pour {} : attendue {}, actuelle {}",
+                person.id, command.expected_revision, person.revision
+            )));
+        }
+        if command.changes.names.is_empty() {
+            return Err(ApplicationError::InvalidInput(
+                "une personne doit avoir au moins un nom".to_owned(),
+            ));
+        }
+        person.names = command.changes.names;
+        person.sex = command.changes.sex;
+        person.notes = command.changes.notes;
+        person.touch(self.clock.now());
+        person.validate()?;
+
+        let mut batch = WriteBatch::new();
+        batch.push(WriteOp::UpdatePerson {
+            person: person.clone(),
+            expected_revision: command.expected_revision,
+        });
+        batch.audit(AuditEntry::new(
+            self.clock.now(),
+            actor.as_str(),
+            "person.update",
+            EntityKind::Person,
+            person.id.as_str(),
+            serde_json::json!({
+                "name": person.display_name(),
+                "revision": person.revision,
+            }),
+        ));
+        self.repository.commit(batch).await?;
+        self.ui.publish(UiEvent::DataChanged {
+            kind: EntityKind::Person,
+            id: person.id.to_string(),
+        });
+        Ok(person)
+    }
+
+    /// Compatibility implementation of the pre-release `delete_person`
+    /// mutation. Deletion is logical by product decision: the person is moved
+    /// to the archive/trash and remains restorable instead of being purged.
+    pub async fn delete_person(&self, command: DeletePerson, actor: &Actor) -> AppResult<()> {
+        self.archive_entity(
+            ArchiveEntity {
+                kind: EntityKind::Person,
+                id: command.id.to_string(),
+                expected_revision: command.expected_revision,
+                reason: Some("suppression demandée ; conservation dans la corbeille".to_owned()),
+            },
+            actor,
+        )
+        .await
+    }
+
     pub async fn get_person(&self, id: &PersonId) -> AppResult<Option<Person>> {
-        Ok(self.repository.get_person(id).await?)
+        Ok(self
+            .repository
+            .get_person(id)
+            .await?
+            .filter(|person| person.archived_at.is_none()))
     }
 
     pub async fn require_person(&self, id: &PersonId) -> AppResult<Person> {
@@ -206,6 +379,547 @@ impl Application {
             page,
         };
         Ok(self.search.search(&request).await?)
+    }
+
+    /// Lists the logical trash. Rows stay in their normal tables and keep their
+    /// identifiers, revisions and dependencies; this method only exposes a
+    /// small cross-entity summary for restoration.
+    pub async fn list_archived(
+        &self,
+        page: PageRequest,
+    ) -> AppResult<Page<genea_storage_api::ArchivedEntity>> {
+        Ok(self.repository.list_archived(page).await?)
+    }
+
+    /// Archives an entity with optimistic concurrency. This is the product's
+    /// ordinary deletion: no row is removed, no foreign key is broken and no
+    /// cascade is invented. Restoration is therefore an exact inverse operation.
+    pub async fn archive_entity(&self, command: ArchiveEntity, actor: &Actor) -> AppResult<()> {
+        let reason = normalize_archive_reason(command.reason.as_deref());
+        macro_rules! archive_branch {
+            ($id_type:ty, $getter:ident, $variant:ident, $field:ident, $entity_kind:expr, $label:literal) => {{
+                let id = <$id_type>::new(&command.id)?;
+                let mut entity = self
+                    .repository
+                    .$getter(&id)
+                    .await?
+                    .ok_or_else(|| ApplicationError::NotFound {
+                        kind: $label,
+                        id: command.id.clone(),
+                    })?;
+                ensure_expected_revision(
+                    entity.revision,
+                    command.expected_revision,
+                    $entity_kind,
+                    &command.id,
+                )?;
+                if entity.archived_at.is_some() {
+                    return Err(ApplicationError::Conflict(format!(
+                        "{} {} est déjà dans la corbeille",
+                        $entity_kind, command.id
+                    )));
+                }
+                let now = self.clock.now();
+                entity.archived_at = Some(now);
+                entity.archive_reason = reason.clone();
+                entity.touch(now);
+                entity.validate()?;
+
+                let mut batch = WriteBatch::new();
+                batch.push(WriteOp::$variant {
+                    $field: entity.clone(),
+                    expected_revision: command.expected_revision,
+                });
+                batch.audit(AuditEntry::new(
+                    now,
+                    actor.as_str(),
+                    format!("{}.archive", $entity_kind.as_str()),
+                    $entity_kind,
+                    command.id.as_str(),
+                    serde_json::json!({
+                        "revision": entity.revision,
+                        "reason": entity.archive_reason,
+                    }),
+                ));
+                self.repository.commit(batch).await?;
+                self.ui.publish(UiEvent::DataChanged {
+                    kind: $entity_kind,
+                    id: command.id.clone(),
+                });
+                Ok(())
+            }};
+        }
+
+        match command.kind {
+            EntityKind::Person => archive_branch!(
+                PersonId,
+                get_person,
+                UpdatePerson,
+                person,
+                EntityKind::Person,
+                "personne"
+            ),
+            EntityKind::Event => archive_branch!(
+                EventId,
+                get_event,
+                UpdateEvent,
+                event,
+                EntityKind::Event,
+                "événement"
+            ),
+            EntityKind::Relationship => archive_branch!(
+                RelationshipId,
+                get_relationship,
+                UpdateRelationship,
+                relationship,
+                EntityKind::Relationship,
+                "relation"
+            ),
+            EntityKind::Source => archive_branch!(
+                SourceId,
+                get_source,
+                UpdateSource,
+                source,
+                EntityKind::Source,
+                "source"
+            ),
+            EntityKind::Assertion => archive_branch!(
+                AssertionId,
+                get_assertion,
+                UpdateAssertion,
+                assertion,
+                EntityKind::Assertion,
+                "assertion"
+            ),
+            EntityKind::Media => archive_branch!(
+                MediaId,
+                get_media,
+                UpdateMedia,
+                media,
+                EntityKind::Media,
+                "média"
+            ),
+            other => Err(ApplicationError::InvalidInput(format!(
+                "type non archivable : {other}"
+            ))),
+        }
+    }
+
+    /// Restores an archived entity. The expected revision must be the revision
+    /// visible in the trash, preventing a restore from overwriting a concurrent
+    /// archive/edit operation.
+    pub async fn restore_entity(&self, command: RestoreEntity, actor: &Actor) -> AppResult<()> {
+        macro_rules! restore_branch {
+            ($id_type:ty, $getter:ident, $variant:ident, $field:ident, $entity_kind:expr, $label:literal) => {{
+                let id = <$id_type>::new(&command.id)?;
+                let mut entity = self
+                    .repository
+                    .$getter(&id)
+                    .await?
+                    .ok_or_else(|| ApplicationError::NotFound {
+                        kind: $label,
+                        id: command.id.clone(),
+                    })?;
+                ensure_expected_revision(
+                    entity.revision,
+                    command.expected_revision,
+                    $entity_kind,
+                    &command.id,
+                )?;
+                if entity.archived_at.is_none() {
+                    return Err(ApplicationError::Conflict(format!(
+                        "{} {} n’est pas dans la corbeille",
+                        $entity_kind, command.id
+                    )));
+                }
+                let now = self.clock.now();
+                entity.archived_at = None;
+                entity.archive_reason = None;
+                entity.touch(now);
+                entity.validate()?;
+
+                let mut batch = WriteBatch::new();
+                batch.push(WriteOp::$variant {
+                    $field: entity.clone(),
+                    expected_revision: command.expected_revision,
+                });
+                batch.audit(AuditEntry::new(
+                    now,
+                    actor.as_str(),
+                    format!("{}.restore", $entity_kind.as_str()),
+                    $entity_kind,
+                    command.id.as_str(),
+                    serde_json::json!({
+                        "revision": entity.revision,
+                    }),
+                ));
+                self.repository.commit(batch).await?;
+                self.ui.publish(UiEvent::DataChanged {
+                    kind: $entity_kind,
+                    id: command.id.clone(),
+                });
+                Ok(())
+            }};
+        }
+
+        match command.kind {
+            EntityKind::Person => restore_branch!(
+                PersonId,
+                get_person,
+                UpdatePerson,
+                person,
+                EntityKind::Person,
+                "personne"
+            ),
+            EntityKind::Event => restore_branch!(
+                EventId,
+                get_event,
+                UpdateEvent,
+                event,
+                EntityKind::Event,
+                "événement"
+            ),
+            EntityKind::Relationship => restore_branch!(
+                RelationshipId,
+                get_relationship,
+                UpdateRelationship,
+                relationship,
+                EntityKind::Relationship,
+                "relation"
+            ),
+            EntityKind::Source => restore_branch!(
+                SourceId,
+                get_source,
+                UpdateSource,
+                source,
+                EntityKind::Source,
+                "source"
+            ),
+            EntityKind::Assertion => restore_branch!(
+                AssertionId,
+                get_assertion,
+                UpdateAssertion,
+                assertion,
+                EntityKind::Assertion,
+                "assertion"
+            ),
+            EntityKind::Media => restore_branch!(
+                MediaId,
+                get_media,
+                UpdateMedia,
+                media,
+                EntityKind::Media,
+                "média"
+            ),
+            other => Err(ApplicationError::InvalidInput(format!(
+                "type non restaurable : {other}"
+            ))),
+        }
+    }
+
+    /// Physically purges an entity already present in the trash. This is the
+    /// only destructive entity operation in the application service. It is
+    /// deliberately narrower than archive: the caller must type the exact
+    /// confirmation word, the revision must match and every remaining reference
+    /// — active or archived — must first be purged.
+    pub async fn purge_entity(&self, command: PurgeEntity, actor: &Actor) -> AppResult<()> {
+        if command.confirmation.trim() != "PURGER" {
+            return Err(ApplicationError::InvalidInput(
+                "la purge définitive exige de saisir exactement PURGER".to_owned(),
+            ));
+        }
+
+        let snapshot = self.repository.snapshot().await?;
+        let mut media_blob = None;
+        let missing = |label| ApplicationError::NotFound {
+            kind: label,
+            id: command.id.clone(),
+        };
+        let (revision, archived, operation) = match command.kind {
+            EntityKind::Person => {
+                let id = PersonId::new(&command.id)?;
+                let entity = snapshot
+                    .people
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| missing("personne"))?;
+                (
+                    entity.revision,
+                    entity.archived_at.is_some(),
+                    WriteOp::DeletePerson {
+                        id,
+                        expected_revision: entity.revision,
+                    },
+                )
+            }
+            EntityKind::Event => {
+                let id = EventId::new(&command.id)?;
+                let entity = snapshot
+                    .events
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| missing("événement"))?;
+                (
+                    entity.revision,
+                    entity.archived_at.is_some(),
+                    WriteOp::DeleteEvent {
+                        id,
+                        expected_revision: entity.revision,
+                    },
+                )
+            }
+            EntityKind::Relationship => {
+                let id = RelationshipId::new(&command.id)?;
+                let entity = snapshot
+                    .relationships
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| missing("relation"))?;
+                (
+                    entity.revision,
+                    entity.archived_at.is_some(),
+                    WriteOp::DeleteRelationship {
+                        id,
+                        expected_revision: entity.revision,
+                    },
+                )
+            }
+            EntityKind::Source => {
+                let id = SourceId::new(&command.id)?;
+                let entity = snapshot
+                    .sources
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| missing("source"))?;
+                (
+                    entity.revision,
+                    entity.archived_at.is_some(),
+                    WriteOp::DeleteSource {
+                        id,
+                        expected_revision: entity.revision,
+                    },
+                )
+            }
+            EntityKind::Assertion => {
+                let id = AssertionId::new(&command.id)?;
+                let entity = snapshot
+                    .assertions
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| missing("assertion"))?;
+                (
+                    entity.revision,
+                    entity.archived_at.is_some(),
+                    WriteOp::DeleteAssertion {
+                        id,
+                        expected_revision: entity.revision,
+                    },
+                )
+            }
+            EntityKind::Media => {
+                let id = MediaId::new(&command.id)?;
+                let entity = snapshot
+                    .media
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| missing("média"))?;
+                media_blob = Some((entity.content_hash.clone(), entity.storage_key.clone()));
+                (
+                    entity.revision,
+                    entity.archived_at.is_some(),
+                    WriteOp::DeleteMedia {
+                        id,
+                        expected_revision: entity.revision,
+                    },
+                )
+            }
+            other => {
+                return Err(ApplicationError::InvalidInput(format!(
+                    "type non purgeable : {other}"
+                )));
+            }
+        };
+
+        ensure_expected_revision(
+            revision,
+            command.expected_revision,
+            command.kind,
+            &command.id,
+        )?;
+        if !archived {
+            return Err(ApplicationError::Conflict(format!(
+                "{} {} doit être dans la corbeille avant une purge définitive",
+                command.kind, command.id
+            )));
+        }
+
+        let (blockers, media_unlinks) = self
+            .purge_scan(&snapshot, command.kind, &command.id)
+            .await?;
+        if !blockers.is_empty() {
+            return Err(ApplicationError::Conflict(format!(
+                "purge impossible tant que des données y font référence : {}",
+                blockers.join(" ; ")
+            )));
+        }
+
+        let mut batch = WriteBatch::new();
+        for (media_id, target) in &media_unlinks {
+            batch.push(WriteOp::UnlinkMedia {
+                media_id: media_id.clone(),
+                target: target.clone(),
+            });
+        }
+        batch.push(operation);
+        batch.audit(AuditEntry::new(
+            self.clock.now(),
+            actor.as_str(),
+            format!("{}.purge", command.kind.as_str()),
+            command.kind,
+            command.id.as_str(),
+            serde_json::json!({
+                "revision": revision,
+                "confirmation": "PURGER",
+                "media_links_removed": media_unlinks.len(),
+            }),
+        ));
+        self.repository.commit(batch).await?;
+
+        // Media bytes are content-addressed and may be shared by duplicate
+        // metadata rows. Remove the object only when no other pre-delete row
+        // uses the same hash, and only after the atomic database commit.
+        if let Some((content_hash, storage_key)) = media_blob {
+            let still_shared = snapshot
+                .media
+                .iter()
+                .any(|media| media.id.as_str() != command.id && media.content_hash == content_hash);
+            if !still_shared && let Err(error) = self.media.delete(&storage_key).await {
+                warn!(
+                    media_id = command.id.as_str(),
+                    storage_key = storage_key.as_str(),
+                    error = %error,
+                    "media metadata purged but blob deletion failed"
+                );
+                if let Err(audit_error) = self
+                    .record_audit(
+                        actor,
+                        "media.purge_blob_failed",
+                        EntityKind::Media,
+                        &command.id,
+                        serde_json::json!({
+                            "storage_key": storage_key,
+                            "error": error.to_string(),
+                        }),
+                    )
+                    .await
+                {
+                    warn!(
+                        media_id = command.id.as_str(),
+                        error = %audit_error,
+                        "failed to record media blob purge failure"
+                    );
+                }
+            }
+        }
+
+        self.ui.publish(UiEvent::DataChanged {
+            kind: command.kind,
+            id: command.id,
+        });
+        Ok(())
+    }
+
+    async fn purge_scan(
+        &self,
+        snapshot: &StoreSnapshot,
+        kind: EntityKind,
+        id: &str,
+    ) -> AppResult<(Vec<String>, Vec<(MediaId, MediaTarget)>)> {
+        let mut media_targets = Vec::new();
+        for media in &snapshot.media {
+            media_targets.push((
+                media.id.clone(),
+                self.repository.targets_for_media(&media.id).await?,
+            ));
+        }
+        let target_kind = match kind {
+            EntityKind::Person => Some("person"),
+            EntityKind::Event => Some("event"),
+            EntityKind::Source => Some("source"),
+            EntityKind::Assertion => Some("assertion"),
+            _ => None,
+        };
+        let mut media_unlinks = Vec::new();
+        if let Some(wanted_kind) = target_kind {
+            for (media_id, targets) in &media_targets {
+                for target in targets {
+                    if target.kind() == wanted_kind && target.id() == id {
+                        media_unlinks.push((media_id.clone(), target.clone()));
+                    }
+                }
+            }
+        }
+        let assertion_subject_is = |wanted_kind: &str| {
+            snapshot.assertions.iter().any(|assertion| {
+                assertion.subject.kind() == wanted_kind && assertion.subject.id() == id
+            })
+        };
+        let mut blockers = Vec::new();
+        match kind {
+            EntityKind::Person => {
+                if snapshot.events.iter().any(|event| {
+                    event
+                        .participants
+                        .iter()
+                        .any(|item| item.person_id.as_str() == id)
+                }) {
+                    blockers.push("un événement y rattache encore cette personne".to_owned());
+                }
+                if snapshot.relationships.iter().any(|relationship| {
+                    relationship
+                        .participants
+                        .iter()
+                        .any(|item| item.person_id.as_str() == id)
+                }) {
+                    blockers.push("une relation y rattache encore cette personne".to_owned());
+                }
+                if assertion_subject_is("person") {
+                    blockers.push("une assertion a encore cette personne pour sujet".to_owned());
+                }
+            }
+            EntityKind::Event => {
+                if assertion_subject_is("event") {
+                    blockers.push("une assertion a encore cet événement pour sujet".to_owned());
+                }
+            }
+            EntityKind::Relationship => {
+                if assertion_subject_is("relationship") {
+                    blockers.push("une assertion a encore cette relation pour sujet".to_owned());
+                }
+            }
+            EntityKind::Source => {
+                if snapshot.assertions.iter().any(|assertion| {
+                    assertion
+                        .source_ids
+                        .iter()
+                        .any(|source_id| source_id.as_str() == id)
+                }) {
+                    blockers.push("une assertion cite encore cette source".to_owned());
+                }
+            }
+            EntityKind::Assertion => {}
+            EntityKind::Media => {
+                if assertion_subject_is("media") {
+                    blockers.push("une assertion a encore ce média pour sujet".to_owned());
+                }
+            }
+            other => {
+                return Err(ApplicationError::InvalidInput(format!(
+                    "type non purgeable : {other}"
+                )));
+            }
+        }
+        Ok((blockers, media_unlinks))
     }
 
     pub async fn person_detail(&self, id: &PersonId) -> AppResult<PersonDetail> {
@@ -410,12 +1124,7 @@ impl Application {
     ) -> AppResult<Assertion> {
         self.ensure_subject_exists(&command.subject).await?;
         for source_id in &command.source_ids {
-            if self.repository.get_source(source_id).await?.is_none() {
-                return Err(ApplicationError::NotFound {
-                    kind: "source",
-                    id: source_id.to_string(),
-                });
-            }
+            self.require_active_source(source_id).await?;
         }
         let now = self.clock.now();
         let id = AssertionId::new(self.ids.next_id())?;
@@ -469,10 +1178,22 @@ impl Application {
 
     async fn ensure_subject_exists(&self, subject: &SubjectRef) -> AppResult<()> {
         let exists = match subject {
-            SubjectRef::Person(id) => self.repository.get_person(id).await?.is_some(),
-            SubjectRef::Event(id) => self.repository.get_event(id).await?.is_some(),
-            SubjectRef::Relationship(id) => self.repository.get_relationship(id).await?.is_some(),
-            SubjectRef::Media(id) => self.repository.get_media(id).await?.is_some(),
+            SubjectRef::Person(id) => self.get_person(id).await?.is_some(),
+            SubjectRef::Event(id) => self
+                .repository
+                .get_event(id)
+                .await?
+                .is_some_and(|event| event.archived_at.is_none()),
+            SubjectRef::Relationship(id) => self
+                .repository
+                .get_relationship(id)
+                .await?
+                .is_some_and(|relationship| relationship.archived_at.is_none()),
+            SubjectRef::Media(id) => self
+                .repository
+                .get_media(id)
+                .await?
+                .is_some_and(|media| media.archived_at.is_none()),
         };
         if exists {
             Ok(())
@@ -1184,6 +1905,300 @@ impl Application {
         }
     }
 
+    // -------------------------------------------------------- entity updates
+
+    async fn require_active_event(&self, id: &EventId) -> AppResult<Event> {
+        self.repository
+            .get_event(id)
+            .await?
+            .filter(|event| event.archived_at.is_none())
+            .ok_or_else(|| ApplicationError::NotFound {
+                kind: "événement",
+                id: id.to_string(),
+            })
+    }
+
+    async fn require_active_relationship(&self, id: &RelationshipId) -> AppResult<Relationship> {
+        self.repository
+            .get_relationship(id)
+            .await?
+            .filter(|relationship| relationship.archived_at.is_none())
+            .ok_or_else(|| ApplicationError::NotFound {
+                kind: "relation",
+                id: id.to_string(),
+            })
+    }
+
+    async fn require_active_source(&self, id: &SourceId) -> AppResult<Source> {
+        self.repository
+            .get_source(id)
+            .await?
+            .filter(|source| source.archived_at.is_none())
+            .ok_or_else(|| ApplicationError::NotFound {
+                kind: "source",
+                id: id.to_string(),
+            })
+    }
+
+    async fn require_active_assertion(&self, id: &AssertionId) -> AppResult<Assertion> {
+        self.repository
+            .get_assertion(id)
+            .await?
+            .filter(|assertion| assertion.archived_at.is_none())
+            .ok_or_else(|| ApplicationError::NotFound {
+                kind: "assertion",
+                id: id.to_string(),
+            })
+    }
+
+    async fn require_active_media(&self, id: &MediaId) -> AppResult<Media> {
+        self.repository
+            .get_media(id)
+            .await?
+            .filter(|media| media.archived_at.is_none())
+            .ok_or_else(|| ApplicationError::NotFound {
+                kind: "média",
+                id: id.to_string(),
+            })
+    }
+
+    /// Replaces the editable fields of an event. Participants are validated
+    /// against active people; the revision check makes concurrent edits fail
+    /// instead of silently overwriting each other.
+    pub async fn update_event(&self, command: UpdateEvent, actor: &Actor) -> AppResult<Event> {
+        let mut event = self.require_active_event(&command.id).await?;
+        ensure_expected_revision(
+            event.revision,
+            command.expected_revision,
+            EntityKind::Event,
+            command.id.as_str(),
+        )?;
+        for participant in &command.changes.participants {
+            self.require_person(&participant.person_id).await?;
+        }
+        event.kind = command.changes.kind;
+        event.date = command.changes.date;
+        event.place = command.changes.place;
+        event.participants = command.changes.participants;
+        event.description = command.changes.description;
+        event.touch(self.clock.now());
+        event.validate()?;
+
+        let mut batch = WriteBatch::new();
+        batch.push(WriteOp::UpdateEvent {
+            event: event.clone(),
+            expected_revision: command.expected_revision,
+        });
+        batch.audit(AuditEntry::new(
+            self.clock.now(),
+            actor.as_str(),
+            "event.update",
+            EntityKind::Event,
+            event.id.as_str(),
+            serde_json::json!({
+                "kind": event.kind.code(),
+                "revision": event.revision,
+            }),
+        ));
+        self.repository.commit(batch).await?;
+        self.ui.publish(UiEvent::DataChanged {
+            kind: EntityKind::Event,
+            id: event.id.to_string(),
+        });
+        Ok(event)
+    }
+
+    /// Replaces the editable fields of a relationship. Participants must be
+    /// active people; no inference or tree cleanup is performed implicitly.
+    pub async fn update_relationship(
+        &self,
+        command: UpdateRelationship,
+        actor: &Actor,
+    ) -> AppResult<Relationship> {
+        let mut relationship = self.require_active_relationship(&command.id).await?;
+        ensure_expected_revision(
+            relationship.revision,
+            command.expected_revision,
+            EntityKind::Relationship,
+            command.id.as_str(),
+        )?;
+        for participant in &command.changes.participants {
+            self.require_person(&participant.person_id).await?;
+        }
+        relationship.kind = command.changes.kind;
+        relationship.participants = command.changes.participants;
+        relationship.start_date = command.changes.start_date;
+        relationship.end_date = command.changes.end_date;
+        relationship.notes = command.changes.notes;
+        relationship.touch(self.clock.now());
+        relationship.validate()?;
+
+        let mut batch = WriteBatch::new();
+        batch.push(WriteOp::UpdateRelationship {
+            relationship: relationship.clone(),
+            expected_revision: command.expected_revision,
+        });
+        batch.audit(AuditEntry::new(
+            self.clock.now(),
+            actor.as_str(),
+            "relationship.update",
+            EntityKind::Relationship,
+            relationship.id.as_str(),
+            serde_json::json!({
+                "kind": relationship.kind.code(),
+                "revision": relationship.revision,
+            }),
+        ));
+        self.repository.commit(batch).await?;
+        self.ui.publish(UiEvent::DataChanged {
+            kind: EntityKind::Relationship,
+            id: relationship.id.to_string(),
+        });
+        Ok(relationship)
+    }
+
+    /// Replaces source metadata. Assertions referring to the source keep their
+    /// references; changing the meaning of a source should instead be modelled
+    /// as a new source when provenance would become ambiguous.
+    pub async fn update_source(&self, command: UpdateSource, actor: &Actor) -> AppResult<Source> {
+        let mut source = self.require_active_source(&command.id).await?;
+        ensure_expected_revision(
+            source.revision,
+            command.expected_revision,
+            EntityKind::Source,
+            command.id.as_str(),
+        )?;
+        source.kind = command.changes.kind;
+        source.title = command.changes.title;
+        source.archive_reference = command.changes.archive_reference;
+        source.repository = command.changes.repository;
+        source.description = command.changes.description;
+        source.url = command.changes.url;
+        source.consultation_notes = command.changes.consultation_notes;
+        source.touch(self.clock.now());
+        source.validate()?;
+
+        let mut batch = WriteBatch::new();
+        batch.push(WriteOp::UpdateSource {
+            source: source.clone(),
+            expected_revision: command.expected_revision,
+        });
+        batch.audit(AuditEntry::new(
+            self.clock.now(),
+            actor.as_str(),
+            "source.update",
+            EntityKind::Source,
+            source.id.as_str(),
+            serde_json::json!({
+                "title": source.title,
+                "revision": source.revision,
+            }),
+        ));
+        self.repository.commit(batch).await?;
+        self.ui.publish(UiEvent::DataChanged {
+            kind: EntityKind::Source,
+            id: source.id.to_string(),
+        });
+        Ok(source)
+    }
+
+    /// Replaces an assertion, including its status and supporting sources.
+    /// Contradictory assertions still coexist; editing does not merge or solve
+    /// genealogical conflicts automatically.
+    pub async fn update_assertion(
+        &self,
+        command: UpdateAssertion,
+        actor: &Actor,
+    ) -> AppResult<Assertion> {
+        let mut assertion = self.require_active_assertion(&command.id).await?;
+        ensure_expected_revision(
+            assertion.revision,
+            command.expected_revision,
+            EntityKind::Assertion,
+            command.id.as_str(),
+        )?;
+        self.ensure_subject_exists(&command.changes.subject).await?;
+        for source_id in &command.changes.source_ids {
+            self.require_active_source(source_id).await?;
+        }
+        assertion.subject = command.changes.subject;
+        assertion.proposition = command.changes.proposition;
+        assertion.status = command.changes.status;
+        assertion.source_ids = command.changes.source_ids;
+        assertion.author = command.changes.author;
+        assertion.confidence = command.changes.confidence;
+        assertion.touch(self.clock.now());
+        assertion.validate()?;
+
+        let mut batch = WriteBatch::new();
+        batch.push(WriteOp::UpdateAssertion {
+            assertion: assertion.clone(),
+            expected_revision: command.expected_revision,
+        });
+        batch.audit(AuditEntry::new(
+            self.clock.now(),
+            actor.as_str(),
+            "assertion.update",
+            EntityKind::Assertion,
+            assertion.id.as_str(),
+            serde_json::json!({
+                "subject": assertion.subject.code(),
+                "status": assertion.status.as_str(),
+                "revision": assertion.revision,
+            }),
+        ));
+        self.repository.commit(batch).await?;
+        self.ui.publish(UiEvent::DataChanged {
+            kind: EntityKind::Assertion,
+            id: assertion.id.to_string(),
+        });
+        Ok(assertion)
+    }
+
+    /// Updates media metadata only. Bytes, MIME type, storage key and content
+    /// hash are immutable so a correction cannot silently replace evidence.
+    pub async fn update_media(&self, command: UpdateMedia, actor: &Actor) -> AppResult<Media> {
+        let mut media = self.require_active_media(&command.id).await?;
+        ensure_expected_revision(
+            media.revision,
+            command.expected_revision,
+            EntityKind::Media,
+            command.id.as_str(),
+        )?;
+        media.kind = command.changes.kind;
+        media.file_name = command.changes.file_name;
+        media.caption = command
+            .changes
+            .caption
+            .map(|caption| caption.trim().to_owned())
+            .filter(|caption| !caption.is_empty());
+        media.touch(self.clock.now());
+        media.validate()?;
+
+        let mut batch = WriteBatch::new();
+        batch.push(WriteOp::UpdateMedia {
+            media: media.clone(),
+            expected_revision: command.expected_revision,
+        });
+        batch.audit(AuditEntry::new(
+            self.clock.now(),
+            actor.as_str(),
+            "media.update",
+            EntityKind::Media,
+            media.id.as_str(),
+            serde_json::json!({
+                "file_name": media.file_name,
+                "revision": media.revision,
+            }),
+        ));
+        self.repository.commit(batch).await?;
+        self.ui.publish(UiEvent::DataChanged {
+            kind: EntityKind::Media,
+            id: media.id.to_string(),
+        });
+        Ok(media)
+    }
+
     // ----------------------------------------------------------------- media
 
     pub async fn add_media(&self, command: NewMedia, actor: &Actor) -> AppResult<Media> {
@@ -1334,10 +2349,22 @@ impl Application {
 
     async fn ensure_media_target(&self, target: &MediaTarget) -> AppResult<()> {
         let exists = match target {
-            MediaTarget::Person(id) => self.repository.get_person(id).await?.is_some(),
-            MediaTarget::Event(id) => self.repository.get_event(id).await?.is_some(),
-            MediaTarget::Source(id) => self.repository.get_source(id).await?.is_some(),
-            MediaTarget::Assertion(id) => self.repository.get_assertion(id).await?.is_some(),
+            MediaTarget::Person(id) => self.get_person(id).await?.is_some(),
+            MediaTarget::Event(id) => self
+                .repository
+                .get_event(id)
+                .await?
+                .is_some_and(|event| event.archived_at.is_none()),
+            MediaTarget::Source(id) => self
+                .repository
+                .get_source(id)
+                .await?
+                .is_some_and(|source| source.archived_at.is_none()),
+            MediaTarget::Assertion(id) => self
+                .repository
+                .get_assertion(id)
+                .await?
+                .is_some_and(|assertion| assertion.archived_at.is_none()),
         };
         if exists {
             Ok(())
@@ -1557,6 +2584,36 @@ impl Application {
             ProposedMutation::CreateMedia(command) => {
                 self.create_staged_media(command, actor).await?;
             }
+            ProposedMutation::UpdatePerson(command) => {
+                self.update_person(command, actor).await?;
+            }
+            ProposedMutation::UpdateEvent(command) => {
+                self.update_event(command, actor).await?;
+            }
+            ProposedMutation::UpdateRelationship(command) => {
+                self.update_relationship(command, actor).await?;
+            }
+            ProposedMutation::UpdateSource(command) => {
+                self.update_source(command, actor).await?;
+            }
+            ProposedMutation::UpdateAssertion(command) => {
+                self.update_assertion(command, actor).await?;
+            }
+            ProposedMutation::UpdateMedia(command) => {
+                self.update_media(command, actor).await?;
+            }
+            ProposedMutation::ArchiveEntity(command) => {
+                self.archive_entity(command, actor).await?;
+            }
+            ProposedMutation::RestoreEntity(command) => {
+                self.restore_entity(command, actor).await?;
+            }
+            ProposedMutation::PurgeEntity(command) => {
+                self.purge_entity(command, actor).await?;
+            }
+            ProposedMutation::DeletePerson(command) => {
+                self.delete_person(command, actor).await?;
+            }
         }
         Ok(())
     }
@@ -1722,7 +2779,7 @@ impl Application {
                     truncated = true;
                     continue;
                 }
-                let Some(person) = self.repository.get_person(&other.person_id).await? else {
+                let Some(person) = self.get_person(&other.person_id).await? else {
                     continue;
                 };
                 let summary = self.summary_with_events(&person).await?;
@@ -1815,22 +2872,35 @@ impl Application {
     /// file portable to another machine. The default version-1 export remains
     /// metadata-only and can only restore media already present locally.
     pub async fn export_with_media(&self, include_media_bytes: bool) -> AppResult<ExportBundle> {
-        let people = self.collect_people().await?;
-        let events = self.collect_events().await?;
-        let relationships = self.collect_relationships().await?;
-        let sources = self.collect_sources().await?;
-        let assertions = self.collect_assertions().await?;
-        let media = self.collect_media(include_media_bytes).await?;
+        // Export from an unfiltered snapshot, not from active workspace lists.
+        // Otherwise archiving a person would silently omit the archived row and
+        // its dependent events/relationships from a so-called portable backup.
+        let snapshot = self.repository.snapshot().await?;
+        let mut media = Vec::new();
+        for medium in snapshot.media {
+            let targets = self.repository.targets_for_media(&medium.id).await?;
+            let data_base64 = if include_media_bytes {
+                let bytes = self.media.get(&medium.storage_key).await?;
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+            } else {
+                None
+            };
+            media.push(ExportMedia {
+                media: medium,
+                targets,
+                data_base64,
+            });
+        }
         Ok(ExportBundle {
             format: "genea-json",
             format_version: if include_media_bytes { 2 } else { 1 },
             schema_version: self.repository.schema_version().await?,
             generated_at: self.clock.now(),
-            people,
-            events,
-            relationships,
-            sources,
-            assertions,
+            people: snapshot.people,
+            events: snapshot.events,
+            relationships: snapshot.relationships,
+            sources: snapshot.sources,
+            assertions: snapshot.assertions,
             media,
         })
     }
@@ -1845,139 +2915,18 @@ impl Application {
         )?)
     }
 
-    /// GEDCOM 5.5.1 rendering of the whole store. Non-fatal conversion issues
-    /// are logged and collected in the returned warnings and traced.
+    /// GEDCOM 5.5.1 rendering of the active workspace. Archived rows and
+    /// dependencies hidden through them are excluded; use portable JSON for a
+    /// complete backup. Non-fatal conversion issues are logged, traced and
+    /// returned as warnings.
     pub async fn export_gedcom(&self) -> AppResult<(String, Vec<String>)> {
-        let bundle = self.export().await?;
+        let mut bundle = self.export().await?;
+        filter_export_to_active_workspace(&mut bundle);
         let rendered = crate::gedcom_export::export(&bundle);
         for warning in &rendered.warnings {
             tracing::warn!("export GEDCOM : {warning}");
         }
         Ok((rendered.text, rendered.warnings))
-    }
-
-    async fn collect_people(&self) -> AppResult<Vec<Person>> {
-        let mut offset = 0;
-        let mut items = Vec::new();
-        loop {
-            let page = self
-                .repository
-                .list_people(&PersonFilter::default(), PageRequest::new(500, offset))
-                .await?;
-            let fetched = page.items.len();
-            items.extend(page.items);
-            offset += u32::try_from(fetched).unwrap_or(u32::MAX);
-            if fetched == 0 || u64::from(offset) >= page.total {
-                break;
-            }
-        }
-        Ok(items)
-    }
-
-    async fn collect_events(&self) -> AppResult<Vec<Event>> {
-        let mut offset = 0;
-        let mut items = Vec::new();
-        loop {
-            let page = self
-                .repository
-                .list_events(
-                    &genea_storage_api::EventFilter::default(),
-                    PageRequest::new(500, offset),
-                )
-                .await?;
-            let fetched = page.items.len();
-            items.extend(page.items);
-            offset += u32::try_from(fetched).unwrap_or(u32::MAX);
-            if fetched == 0 || u64::from(offset) >= page.total {
-                break;
-            }
-        }
-        Ok(items)
-    }
-
-    async fn collect_relationships(&self) -> AppResult<Vec<genea_domain::Relationship>> {
-        let mut offset = 0;
-        let mut items = Vec::new();
-        loop {
-            let page = self
-                .repository
-                .list_relationships(PageRequest::new(500, offset))
-                .await?;
-            let fetched = page.items.len();
-            items.extend(page.items);
-            offset += u32::try_from(fetched).unwrap_or(u32::MAX);
-            if fetched == 0 || u64::from(offset) >= page.total {
-                break;
-            }
-        }
-        Ok(items)
-    }
-
-    async fn collect_sources(&self) -> AppResult<Vec<Source>> {
-        let mut offset = 0;
-        let mut items = Vec::new();
-        loop {
-            let page = self
-                .repository
-                .list_sources(PageRequest::new(500, offset))
-                .await?;
-            let fetched = page.items.len();
-            items.extend(page.items);
-            offset += u32::try_from(fetched).unwrap_or(u32::MAX);
-            if fetched == 0 || u64::from(offset) >= page.total {
-                break;
-            }
-        }
-        Ok(items)
-    }
-
-    async fn collect_assertions(&self) -> AppResult<Vec<Assertion>> {
-        let mut offset = 0;
-        let mut items = Vec::new();
-        loop {
-            let page = self
-                .repository
-                .list_assertions(PageRequest::new(500, offset))
-                .await?;
-            let fetched = page.items.len();
-            items.extend(page.items);
-            offset += u32::try_from(fetched).unwrap_or(u32::MAX);
-            if fetched == 0 || u64::from(offset) >= page.total {
-                break;
-            }
-        }
-        Ok(items)
-    }
-
-    async fn collect_media(&self, include_media_bytes: bool) -> AppResult<Vec<ExportMedia>> {
-        let mut offset = 0;
-        let mut items = Vec::new();
-        loop {
-            let page = self
-                .repository
-                .list_media(PageRequest::new(500, offset))
-                .await?;
-            let fetched = page.items.len();
-            for media in page.items {
-                let targets = self.repository.targets_for_media(&media.id).await?;
-                let data_base64 = if include_media_bytes {
-                    let bytes = self.media.get(&media.storage_key).await?;
-                    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
-                } else {
-                    None
-                };
-                items.push(ExportMedia {
-                    media,
-                    targets,
-                    data_base64,
-                });
-            }
-            offset += u32::try_from(fetched).unwrap_or(u32::MAX);
-            if fetched == 0 || u64::from(offset) >= page.total {
-                break;
-            }
-        }
-        Ok(items)
     }
 
     // --------------------------------------------------------------- helpers
@@ -1991,7 +2940,7 @@ impl Application {
             if summaries.contains_key(id.as_str()) {
                 continue;
             }
-            if let Some(person) = self.repository.get_person(&id).await? {
+            if let Some(person) = self.get_person(&id).await? {
                 summaries.insert(id.to_string(), PersonSummary::from_person(&person));
             }
         }
