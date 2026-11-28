@@ -595,7 +595,36 @@ pre {
 
 .proposal-fields textarea { resize: vertical; }
 
+.media-upload {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0.8rem 0;
+  padding: 0.7rem;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.media-upload input {
+  font: inherit;
+  padding: 0.35rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  color: inherit;
+}
+
 /* ------------------------------------------------------------------ chat */
+
+.conversation-picker select {
+  font: inherit;
+  max-width: 24rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  color: inherit;
+}
 
 .chat-actions {
   display: flex;

@@ -63,12 +63,12 @@ pub fn validate_metadata(metadata: &Metadata) -> Result<(), DomainError> {
 
 /// Validate optional free text (trimmed, bounded).
 pub(crate) fn validate_optional_text(field: &str, value: Option<&str>) -> Result<(), DomainError> {
-    if let Some(text) = value {
-        if text.len() > MAX_TEXT_LEN {
-            return Err(DomainError::validation(format!(
-                "{field} exceeds {MAX_TEXT_LEN} bytes"
-            )));
-        }
+    if let Some(text) = value
+        && text.len() > MAX_TEXT_LEN
+    {
+        return Err(DomainError::validation(format!(
+            "{field} exceeds {MAX_TEXT_LEN} bytes"
+        )));
     }
     Ok(())
 }

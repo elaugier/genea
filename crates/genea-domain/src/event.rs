@@ -126,10 +126,10 @@ impl Place {
 
     pub fn validate(&self) -> Result<(), DomainError> {
         validate_required_text("place name", &self.name, 500)?;
-        if let Some((lat, lon)) = self.coordinates {
-            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
-                return Err(DomainError::validation("invalid place coordinates"));
-            }
+        if let Some((lat, lon)) = self.coordinates
+            && (!(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon))
+        {
+            return Err(DomainError::validation("invalid place coordinates"));
         }
         for (field, value) in [
             ("locality", &self.locality),

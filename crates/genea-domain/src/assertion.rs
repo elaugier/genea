@@ -184,17 +184,17 @@ impl Assertion {
                 ));
             }
         }
-        if let Some(author) = &self.author {
-            if author.len() > 500 {
-                return Err(DomainError::validation("assertion author is too long"));
-            }
+        if let Some(author) = &self.author
+            && author.len() > 500
+        {
+            return Err(DomainError::validation("assertion author is too long"));
         }
-        if let Some(confidence) = self.confidence {
-            if !(1..=100).contains(&confidence) {
-                return Err(DomainError::validation(
-                    "assertion confidence must be between 1 and 100",
-                ));
-            }
+        if let Some(confidence) = self.confidence
+            && !(1..=100).contains(&confidence)
+        {
+            return Err(DomainError::validation(
+                "assertion confidence must be between 1 and 100",
+            ));
         }
         Ok(())
     }

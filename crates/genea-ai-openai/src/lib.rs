@@ -487,13 +487,13 @@ impl SseDecoder {
             return;
         };
         if let Some(delta) = choice.get("delta") {
-            if let Some(text) = delta.get("content").and_then(Value::as_str) {
-                if !text.is_empty() {
-                    self.content.push_str(text);
-                    events.push(StreamEvent::TextDelta {
-                        text: text.to_owned(),
-                    });
-                }
+            if let Some(text) = delta.get("content").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                self.content.push_str(text);
+                events.push(StreamEvent::TextDelta {
+                    text: text.to_owned(),
+                });
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {

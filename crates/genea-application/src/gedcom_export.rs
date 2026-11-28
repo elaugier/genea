@@ -83,10 +83,10 @@ fn format_calendar(date: genea_domain::CalendarDate) -> String {
     if let Some(day) = date.day {
         tokens.push(format!("{day:02}"));
     }
-    if let Some(month) = date.month {
-        if let Some(token) = MONTHS.get(usize::from(month) - 1) {
-            tokens.push((*token).to_owned());
-        }
+    if let Some(month) = date.month
+        && let Some(token) = MONTHS.get(usize::from(month) - 1)
+    {
+        tokens.push((*token).to_owned());
     }
     tokens.push(date.year.to_string());
     tokens.join(" ")
@@ -97,12 +97,12 @@ fn format_calendar(date: genea_domain::CalendarDate) -> String {
 /// importer can read it back — otherwise the structured date is rendered in
 /// the standard form, with its qualifier.
 pub fn format_gedcom_date(date: &GenealogicalDate) -> String {
-    if let Some(original) = &date.original {
-        if !original.trim().is_empty() {
-            let trimmed = original.trim();
-            if crate::gedcom::parse_gedcom_date(trimmed).is_some() {
-                return trimmed.to_owned();
-            }
+    if let Some(original) = &date.original
+        && !original.trim().is_empty()
+    {
+        let trimmed = original.trim();
+        if crate::gedcom::parse_gedcom_date(trimmed).is_some() {
+            return trimmed.to_owned();
         }
     }
     let prefix = match date.qualifier {

@@ -294,10 +294,10 @@ impl Orchestrator {
     ) -> AiResult<GenerateResponse> {
         if !self.provider.capabilities().streaming {
             let response = self.provider.generate(request).await?;
-            if let Some(sink) = on_delta {
-                if !response.message.content.is_empty() {
-                    sink(&response.message.content);
-                }
+            if let Some(sink) = on_delta
+                && !response.message.content.is_empty()
+            {
+                sink(&response.message.content);
             }
             return Ok(response);
         }

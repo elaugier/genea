@@ -158,7 +158,10 @@ function switchView(view) {
   $("#main").focus({ preventScroll: true });
   if (view === "people") loadPeople(state.search);
   if (view === "timeline") showTimeline(state.timelinePerson);
-  if (view === "chat") $("#chat-input").focus();
+  if (view === "chat") {
+    loadConversations();
+    $("#chat-input").focus();
+  }
   if (view === "sources") loadSources();
   if (view === "proposals") loadProposals();
   if (view === "audit") loadAudit();
@@ -271,6 +274,84 @@ async function loadPerson(id) {
 
 function sectionTitle(title) {
   return node("h3", { class: "section-title", text: title });
+}
+
+
+async function apiUpload(path, formData) {
+  if (!state.writeToken) await acquireWriteToken();
+  if (!state.writeToken) throw new Error("jeton d’écriture indisponible");
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "X-Genea-Write": state.writeToken,
+    },
+    body: formData,
+  });
+  return readJson(response);
+}
+
+async function submitMediaUpload(event, personId) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const input = form.querySelector('input[type="file"]');
+  const caption = form.querySelector('input[name="caption"]').value.trim();
+  const file = input.files && input.files[0];
+  if (!file) {
+    notify("Choisissez un fichier image ou PDF à proposer.", "error");
+    return;
+  }
+  if (file.size > 32 * 1024 * 1024) {
+    notify("Le média dépasse la limite de 32 Mio.", "error");
+    return;
+  }
+  const data = new FormData();
+  data.append("file", file, file.name);
+  const params = new URLSearchParams({
+    target_kind: "person",
+    target_id: personId,
+    kind: file.type === "application/pdf" ? "document_scan" : "photograph",
+  });
+  if (caption) params.set("caption", caption);
+  try {
+    const view = await apiUpload(`/api/media/propose?${params.toString()}`, data);
+    notify(`Média « ${file.name} » mis en attente ; acceptez la proposition pour l’associer.`, "ok");
+    form.reset();
+    refreshPendingCount();
+    if (state.view === "proposals") loadProposals();
+    return view;
+  } catch (error) {
+    notify(`Téléversement impossible : ${error.message}`, "error");
+  }
+}
+
+function mediaUploadForm(personId) {
+  const file = node("input", {
+    type: "file",
+    name: "file",
+    accept: "image/jpeg,image/png,image/gif,image/webp,application/pdf",
+    required: "required",
+  });
+  const caption = node("input", {
+    type: "text",
+    name: "caption",
+    maxlength: "500",
+    placeholder: "Légende (facultatif)",
+  });
+  const form = node(
+    "form",
+    { class: "media-upload" },
+    node("strong", { text: "Proposer un média" }),
+    file,
+    caption,
+    node("button", { class: "btn", type: "submit", text: "Téléverser en attente" }),
+    node("small", {
+      class: "muted",
+      text: "JPEG, PNG, GIF, WebP ou PDF · 32 Mio maximum · aucune association avant confirmation.",
+    })
+  );
+  form.addEventListener("submit", (event) => submitMediaUpload(event, personId));
+  return form;
 }
 
 function renderPerson(detail, tree) {
@@ -402,6 +483,7 @@ function renderPerson(detail, tree) {
     }
     fragments.push(grid);
   }
+  fragments.push(mediaUploadForm(person.id));
 
   fragments.push(sectionTitle("Arbre"));
   if (tree) {
@@ -841,6 +923,38 @@ function buildSourceMutation() {
   };
 }
 
+
+function buildAssertionMutation() {
+  const person = resolvePersonInput($("#assertion-person").value, "La personne concernée");
+  const proposition = $("#assertion-proposition").value.trim();
+  if (!proposition) {
+    throw new Error("La proposition de l’assertion est nécessaire.");
+  }
+  const confidenceText = $("#assertion-confidence").value.trim();
+  let confidence = null;
+  if (confidenceText) {
+    confidence = Number(confidenceText);
+    if (!Number.isInteger(confidence) || confidence < 1 || confidence > 100) {
+      throw new Error("La confiance doit être un entier entre 1 et 100.");
+    }
+  }
+  const sourceIds = $("#assertion-sources")
+    .value.split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  return {
+    type: "create_assertion",
+    command: {
+      subject: { kind: "person", id: person },
+      proposition,
+      status: $("#assertion-status").value,
+      source_ids: sourceIds,
+      author: null,
+      confidence,
+    },
+  };
+}
+
 function buildProposal(kind) {
   if (kind === "person") {
     const name = $("#proposal-name").value.trim();
@@ -874,6 +988,13 @@ function buildProposal(kind) {
     return {
       mutation,
       title: `Source « ${mutation.command.title} »`,
+    };
+  }
+  if (kind === "assertion") {
+    const mutation = buildAssertionMutation();
+    return {
+      mutation,
+      title: "Assertion",
     };
   }
   throw new Error("Type de proposition inconnu.");
@@ -910,6 +1031,64 @@ function updateProposalBadge(count) {
 }
 
 // --------------------------------------------------------------------- chat
+
+function conversationTitle(conversation) {
+  const date = new Date(conversation.updated_at || conversation.created_at);
+  const stamp = Number.isNaN(date.getTime()) ? "" : ` · ${date.toLocaleString("fr-FR")}`;
+  return `${conversation.title || "Conversation"}${stamp}`;
+}
+
+async function loadConversations() {
+  const select = $("#chat-conversations");
+  if (!select) return;
+  try {
+    const page = await api("/api/conversations?limit=100");
+    const items = page.items || [];
+    state.chat.conversations = items;
+    const current = state.chat.conversationId || "";
+    select.replaceChildren(node("option", { value: "" }, "Nouvelle conversation"));
+    for (const conversation of items) {
+      select.append(
+        node("option", { value: conversation.id }, conversationTitle(conversation))
+      );
+    }
+    select.value = items.some((conversation) => conversation.id === current) ? current : "";
+  } catch (error) {
+    notify(`Conversations indisponibles : ${error.message}`, "error");
+  }
+}
+
+async function loadConversation(id) {
+  if (!id || state.chat.busy) return;
+  state.chat.conversationId = id;
+  state.chat.streamed = "";
+  const log = $("#chat-log");
+  log.replaceChildren(node("p", { class: "empty" }, "Chargement de la conversation…"));
+  try {
+    const detail = await api(`/api/conversations/${encodeURIComponent(id)}`);
+    log.replaceChildren();
+    let visible = 0;
+    for (const message of detail.messages || []) {
+      if (message.role !== "user" && message.role !== "assistant") continue;
+      appendChatMessage(message.role, message.content);
+      visible += 1;
+    }
+    if (visible === 0) {
+      log.replaceChildren(
+        node("p", { class: "empty" }, "Cette conversation ne contient aucun message visible.")
+      );
+    }
+    $("#chat-conversations").value = id;
+    $("#chat-status").textContent = "Conversation reprise.";
+    scrollChat();
+  } catch (error) {
+    state.chat.conversationId = null;
+    $("#chat-conversations").value = "";
+    log.replaceChildren(
+      node("p", { class: "error-box" }, `Impossible de reprendre la conversation : ${error.message}`)
+    );
+  }
+}
 
 function scrollChat() {
   const log = $("#chat-log");
@@ -1068,6 +1247,7 @@ async function submitChat(event) {
           refreshPendingCount();
           loadStats();
           if (state.view === "proposals") loadProposals();
+          loadConversations();
         },
         error: (payload) => {
           const text = payload.error || "réponse interrompue";
@@ -1090,6 +1270,7 @@ function resetChat() {
   if (state.chat.busy) return;
   state.chat.conversationId = null;
   state.chat.streamed = "";
+  $("#chat-conversations").value = "";
   $("#chat-log").replaceChildren(
     node("p", { class: "empty" }, "Posez une question sur vos données ou demandez une proposition.")
   );
@@ -1229,6 +1410,10 @@ $("#event-kind").addEventListener("change", updateCustomKinds);
 $("#source-kind").addEventListener("change", updateCustomKinds);
 $("#chat-form").addEventListener("submit", submitChat);
 $("#chat-reset").addEventListener("click", resetChat);
+$("#chat-conversations").addEventListener("change", (event) => {
+  const id = event.target.value;
+  if (id) loadConversation(id);
+});
 $("#chat-input").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();

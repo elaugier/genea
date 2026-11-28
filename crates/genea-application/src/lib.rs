@@ -13,6 +13,7 @@ pub mod demo;
 pub mod error;
 pub mod gedcom;
 pub mod gedcom_export;
+pub mod json_import;
 pub mod service;
 pub mod types;
 pub mod ui;
@@ -21,10 +22,12 @@ pub use actor::Actor;
 pub use clock::{Clock, IdGenerator, SequenceIdGenerator, SystemClock, UuidGenerator};
 pub use commands::{
     NewAssertion, NewEvent, NewMedia, NewPerson, NewRelationship, NewSource, ProposedMutation,
+    StagedMedia,
 };
 pub use error::{AppResult, ApplicationError};
 pub use gedcom::{GedcomError, GedcomStats, ImportReport, ParsedGedcom, parse as parse_gedcom};
 pub use gedcom_export::{GedcomExport, export as export_gedcom_text};
+pub use json_import::{JsonImportReport, JsonImportStats, prepare as prepare_json_import};
 pub use service::{Application, ExportBundle, ExportMedia};
 pub use types::{
     EventView, PersonDetail, PersonSummary, ProposalView, RelationshipView, SearchHitView,

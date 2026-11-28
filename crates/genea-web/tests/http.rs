@@ -700,3 +700,228 @@ async fn rejected_web_proposals_write_nothing() {
         before
     );
 }
+
+#[tokio::test]
+async fn oversized_write_bodies_are_rejected_before_parsing() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let filler = "x".repeat(300 * 1024);
+    let payload = serde_json::json!({
+        "mutation": person_mutation("Trop Grand")["mutation"],
+        "rationale": filler,
+    })
+    .to_string();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/proposals")
+        .header(header::HOST, "127.0.0.1:7777")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-genea-write", token)
+        .body(Body::from(payload))
+        .expect("request");
+    let response = app.oneshot(request).await.expect("router response");
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn write_token_bruteforce_is_rate_limited() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let wrong = Some("00000000000000000000000000000000");
+
+    for _ in 0..120 {
+        let (status, _) = oneshot_json(
+            &app,
+            post("/api/proposals", wrong, &person_mutation("Bruteforce")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, body) = oneshot_json(
+        &app,
+        post("/api/proposals", wrong, &person_mutation("Bruteforce")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(body["error"].as_str().expect("error").contains("trop"));
+}
+
+#[tokio::test]
+async fn persisted_conversations_can_be_listed_and_reloaded() {
+    let harness = harness().await;
+    let app = chat_app(&harness);
+    let token = write_token(&app).await;
+
+    let (status, _, body) = oneshot_text(
+        &app,
+        post(
+            "/api/chat",
+            Some(&token),
+            &serde_json::json!({"message": "crée une personne Conversation Web"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A fresh router simulates a browser reload. The conversation history is
+    // application state, not page memory, so it remains available.
+    let reloaded = router(Arc::clone(&harness.application));
+    let (status, page) = oneshot_json(&reloaded, get("/api/conversations?limit=20")).await;
+    assert_eq!(status, StatusCode::OK);
+    let conversations = page["items"].as_array().expect("conversations");
+    let conversation = conversations
+        .iter()
+        .find(|conversation| {
+            conversation["title"]
+                .as_str()
+                .is_some_and(|title| title.contains("Conversation Web"))
+        })
+        .expect("new conversation");
+    let id = conversation["id"].as_str().expect("conversation id");
+
+    let (status, detail) = oneshot_json(&reloaded, get(&format!("/api/conversations/{id}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["conversation"]["id"], id);
+    let messages = detail["messages"].as_array().expect("messages");
+    assert!(messages.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("Conversation Web"))
+    }));
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["role"] == "assistant")
+    );
+}
+
+#[tokio::test]
+async fn web_assertion_proposal_applies_after_confirmation() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let before = harness.application.stats().await.expect("stats").assertions;
+
+    let mutation = serde_json::json!({
+        "mutation": {
+            "type": "create_assertion",
+            "command": {
+                "subject": {"kind": "person", "id": harness.root_id},
+                "proposition": "Naissance attestée par l’acte fictif du test web.",
+                "status": "documented",
+                "source_ids": [],
+                "author": null,
+                "confidence": 90
+            }
+        },
+        "rationale": "Assertion proposée depuis le navigateur."
+    });
+    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &mutation)).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    assert_eq!(view["mutation"]["type"], "create_assertion");
+    assert_eq!(
+        harness.application.stats().await.expect("stats").assertions,
+        before
+    );
+
+    let id = view["proposal"]["id"].as_str().expect("id");
+    let (status, view) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(
+        harness.application.stats().await.expect("stats").assertions,
+        before + 1
+    );
+}
+
+fn multipart_request(
+    uri: &str,
+    token: &str,
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> Request<Body> {
+    let boundary = "genea-test-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:7777")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("x-genea-write", token)
+        .body(Body::from(body))
+        .expect("request")
+}
+
+#[tokio::test]
+async fn web_media_upload_is_staged_then_applied_only_after_acceptance() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let before = harness.application.stats().await.expect("stats").media;
+
+    let uri = format!(
+        "/api/media/propose?target_kind=person&target_id={}&kind=document_scan&caption=Acte%20de%20test",
+        harness.root_id
+    );
+    let mismatch = multipart_request(&uri, &token, "acte.pdf", "application/pdf", b"not a pdf");
+    let (status, body) = oneshot_json(&app, mismatch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        harness.application.stats().await.expect("stats").media,
+        before
+    );
+
+    let valid = multipart_request(
+        &uri,
+        &token,
+        "acte.pdf",
+        "application/pdf",
+        b"%PDF-1.4\n%test\n",
+    );
+    let (status, view) = oneshot_json(&app, valid).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    assert_eq!(view["mutation"]["type"], "create_media");
+    assert_eq!(view["mutation"]["command"]["file_name"], "acte.pdf");
+    assert_eq!(view["mutation"]["command"]["byte_size"], 15);
+    assert_eq!(
+        harness.application.stats().await.expect("stats").media,
+        before
+    );
+
+    let id = view["proposal"]["id"].as_str().expect("proposal id");
+    let (status, accepted) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(
+        harness.application.stats().await.expect("stats").media,
+        before + 1
+    );
+}

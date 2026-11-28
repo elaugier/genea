@@ -19,6 +19,7 @@ use config::{AiConfig, Config};
 use genea_ai_api::{ModelCapabilities, ModelProvider};
 use genea_ai_fake::FakeProvider;
 use genea_ai_openai::{OpenAiCompatibleProvider, OpenAiConfig};
+use genea_application::gedcom::MAX_GEDCOM_BYTES;
 use genea_application::{
     Actor, Application, ApplicationError, NewEvent, NewPerson, NewRelationship, NewSource,
     PersonDetail, PersonSummary, ProposalView,
@@ -31,7 +32,7 @@ use genea_domain::{
 use genea_extensions::{ExtensionHost, ExtensionManifest, TrustDecision};
 use genea_media_local::LocalMediaStore;
 use genea_orchestrator::Orchestrator;
-use genea_storage_api::ProposalStatus;
+use genea_storage_api::{GenealogyRepository, ProposalStatus};
 use genea_storage_sqlite::SqliteStore;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -118,6 +119,9 @@ enum Command {
         /// Écrit dans ce fichier au lieu de la sortie standard (format JSON).
         #[arg(long, short)]
         output: Option<PathBuf>,
+        /// Inclut les octets des médias en base64 pour un export JSON portable.
+        #[arg(long)]
+        include_media: bool,
         #[command(subcommand)]
         command: Option<ExportCommand>,
     },
@@ -128,6 +132,15 @@ enum Command {
     },
     /// Sauvegarde cohérente de la base `SQLite`.
     Backup { destination: PathBuf },
+    /// Restaure une sauvegarde `SQLite` après validation explicite.
+    Restore {
+        source: PathBuf,
+        /// Confirme le remplacement de la base courante.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Écrit un paquet de diagnostic JSON sans contenu généalogique.
+    SupportBundle { destination: PathBuf },
     /// Outils d'extension.
     Ext {
         #[command(subcommand)]
@@ -236,6 +249,16 @@ enum ImportCommand {
         #[arg(long)]
         dry_run: bool,
         /// Ignore les enregistrements dont l'identifiant gedcom- existe déjà.
+        #[arg(long)]
+        skip_existing: bool,
+    },
+    /// Importe un export JSON genea (v1 métadonnées, v2 avec médias embarqués).
+    Json {
+        file: PathBuf,
+        /// Valide et affiche ce qui serait importé sans rien écrire.
+        #[arg(long)]
+        dry_run: bool,
+        /// Ignore les entités dont l'identifiant existe déjà.
         #[arg(long)]
         skip_existing: bool,
     },
@@ -378,10 +401,14 @@ async fn run(cli: Cli) -> Result<()> {
             let runtime = Runtime::build(&config).await?;
             cmd_proposals(&runtime, command, json_output).await
         }
-        Command::Export { output, command } => {
+        Command::Export {
+            output,
+            include_media,
+            command,
+        } => {
             let config = Config::load_optional(cli.config.as_deref())?;
             let runtime = Runtime::build(&config).await?;
-            cmd_export(&runtime, output.as_deref(), command).await
+            cmd_export(&runtime, output.as_deref(), include_media, command).await
         }
         Command::Import { command } => {
             let config = Config::load_optional(cli.config.as_deref())?;
@@ -398,6 +425,14 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("Sauvegarde écrite : {}", destination.display());
             }
             Ok(())
+        }
+        Command::Restore { source, yes } => {
+            let config = Config::load_optional(cli.config.as_deref())?;
+            cmd_restore(&config, &source, yes, json_output).await
+        }
+        Command::SupportBundle { destination } => {
+            let config = Config::load_optional(cli.config.as_deref())?;
+            cmd_support_bundle(&config, &destination, json_output).await
         }
         Command::Ext { command } => {
             let config = Config::load_optional(cli.config.as_deref())?;
@@ -479,10 +514,10 @@ async fn cmd_init(explicit: Option<&Path>, demo: bool, json_output: bool) -> Res
     if path.exists() {
         println!("Configuration existante conservée : {}", path.display());
     } else {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let text = Config::default().to_toml()?;
         std::fs::write(&path, text).with_context(|| format!("écriture de {}", path.display()))?;
@@ -517,6 +552,162 @@ async fn cmd_init(explicit: Option<&Path>, demo: bool, json_output: bool) -> Res
             println!("Jeu de démonstration fictif chargé.");
         }
         println!("Essayez : cargo run -p genea-cli -- tui");
+    }
+    Ok(())
+}
+
+async fn validate_restore_source(source: &Path) -> Result<u32> {
+    if !source.is_file() {
+        bail!("sauvegarde introuvable : {}", source.display());
+    }
+    let probe = std::env::temp_dir().join(format!(
+        "genea-restore-check-{}-{}.db",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    std::fs::copy(source, &probe)
+        .with_context(|| format!("copie de validation de {}", source.display()))?;
+    let result = async {
+        let store = SqliteStore::open(&probe).context("ouverture de la sauvegarde")?;
+        store
+            .schema_version()
+            .await
+            .context("schéma de la sauvegarde")
+    }
+    .await;
+    let _ = std::fs::remove_file(&probe);
+    let _ = std::fs::remove_file(probe.with_extension("db-wal"));
+    let _ = std::fs::remove_file(probe.with_extension("db-shm"));
+    let version = result?;
+    if version == 0 {
+        bail!("la sauvegarde ne contient pas un schéma genea initialisé");
+    }
+    Ok(version)
+}
+
+async fn cmd_restore(config: &Config, source: &Path, yes: bool, json_output: bool) -> Result<()> {
+    if !yes {
+        bail!(
+            "restauration refusée : arrêtez genea, vérifiez la sauvegarde puis relancez avec --yes"
+        );
+    }
+    let target = config.storage.database.clone();
+    if source == target {
+        bail!("la sauvegarde et la base cible sont le même fichier");
+    }
+    let schema_version = validate_restore_source(source).await?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut safety_backup = None;
+    if target.exists() {
+        let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+        let file_name = target.file_name().map_or_else(
+            || "genea.db".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let safety = target.with_file_name(format!("{file_name}.pre-restore-{stamp}.bak"));
+        if safety.exists() {
+            bail!(
+                "la sauvegarde de sécurité existe déjà : {}",
+                safety.display()
+            );
+        }
+        let current = SqliteStore::open(&target).context("ouverture de la base courante")?;
+        current.backup_to(&safety).await?;
+        safety_backup = Some(safety);
+    }
+
+    // A stale WAL/SHM pair must never be replayed over the restored file.
+    for suffix in ["wal", "shm"] {
+        let sidecar = target.with_file_name(format!(
+            "{}-{suffix}",
+            target.file_name().map_or_else(
+                || "genea.db".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        ));
+        if sidecar.exists() {
+            std::fs::remove_file(&sidecar)
+                .with_context(|| format!("suppression de {}", sidecar.display()))?;
+        }
+    }
+    std::fs::copy(source, &target).with_context(|| {
+        format!(
+            "restauration de {} vers {}",
+            source.display(),
+            target.display()
+        )
+    })?;
+
+    if json_output {
+        print_json(&json!({
+            "restored": target,
+            "source": source,
+            "schema_version": schema_version,
+            "safety_backup": safety_backup,
+        }))?;
+    } else {
+        println!(
+            "Restauration terminée : {} (schéma v{}).",
+            target.display(),
+            schema_version
+        );
+        if let Some(safety) = safety_backup {
+            println!("Base précédente conservée : {}", safety.display());
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_support_bundle(config: &Config, destination: &Path, json_output: bool) -> Result<()> {
+    if destination.exists() {
+        bail!(
+            "le paquet de diagnostic existe déjà : {}",
+            destination.display()
+        );
+    }
+    let runtime = Runtime::build(config).await?;
+    let stats = runtime.application.stats().await.ok();
+    let storage_ok = runtime.application.health_check().await.is_ok();
+    let capabilities = runtime.orchestrator.capabilities().clone();
+    let bundle = json!({
+        "format": "genea-support-bundle",
+        "format_version": 1,
+        "created_at": chrono::Utc::now(),
+        "genea_version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "database": config.storage.database,
+        "media": config.storage.media,
+        "storage_ok": storage_ok,
+        "stats": stats,
+        "provider": capabilities,
+        "ai_config": {
+            "provider": config.ai.provider,
+            "base_url": config.ai.base_url,
+            "model": config.ai.model,
+            "api_key_env": config.ai.api_key_env,
+            "allow_remote_data": config.ai.allow_remote_data,
+            "timeout_secs": config.ai.timeout_secs,
+        },
+        "privacy_note": "Ne contient ni noms, ni dates, ni assertions, ni conversations, ni octets de médias. Relisez avant envoi.",
+    });
+    if let Some(parent) = destination.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(destination, serde_json::to_string_pretty(&bundle)?)
+        .with_context(|| format!("écriture de {}", destination.display()))?;
+    if json_output {
+        print_json(&json!({"support_bundle": destination}))?;
+    } else {
+        println!("Paquet de diagnostic écrit : {}", destination.display());
+        println!(
+            "Relisez-le avant envoi : il contient les chemins et la configuration non secrète."
+        );
     }
     Ok(())
 }
@@ -929,6 +1120,7 @@ async fn cmd_proposals(
 async fn cmd_export(
     runtime: &Runtime,
     output: Option<&Path>,
+    include_media: bool,
     command: Option<ExportCommand>,
 ) -> Result<()> {
     match command {
@@ -947,11 +1139,18 @@ async fn cmd_export(
             Ok(())
         }
         None => {
-            let json = runtime.application.export_json().await?;
+            let json = runtime
+                .application
+                .export_json_with_media(include_media)
+                .await?;
             match output {
                 Some(path) => {
                     write_text_file(path, &json)?;
-                    println!("Export écrit : {}", path.display());
+                    if include_media {
+                        println!("Export portable avec médias écrit : {}", path.display());
+                    } else {
+                        println!("Export écrit : {}", path.display());
+                    }
                 }
                 None => println!("{json}"),
             }
@@ -961,12 +1160,33 @@ async fn cmd_export(
 }
 
 fn write_text_file(path: &Path, contents: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, contents).with_context(|| format!("écriture de {}", path.display()))
+}
+
+/// Hard cap for imports loaded in memory. This is intentionally generous for
+/// real family trees while preventing a pathological file from exhausting RAM.
+const MAX_IMPORT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_import_text(file: &Path) -> Result<String> {
+    read_import_text_limited(file, MAX_IMPORT_FILE_BYTES)
+}
+
+fn read_import_text_limited(file: &Path, max_bytes: u64) -> Result<String> {
+    let metadata = std::fs::metadata(file)
+        .with_context(|| format!("lecture des métadonnées de {}", file.display()))?;
+    if metadata.len() > max_bytes {
+        bail!(
+            "fichier d'import trop volumineux : {} octets, limite {} octets",
+            metadata.len(),
+            max_bytes
+        );
+    }
+    std::fs::read_to_string(file).with_context(|| format!("lecture de {}", file.display()))
 }
 
 async fn cmd_import(runtime: &Runtime, command: ImportCommand, json_output: bool) -> Result<()> {
@@ -976,8 +1196,7 @@ async fn cmd_import(runtime: &Runtime, command: ImportCommand, json_output: bool
             dry_run,
             skip_existing,
         } => {
-            let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("lecture de {}", file.display()))?;
+            let text = read_import_text_limited(&file, MAX_GEDCOM_BYTES as u64)?;
             let import_name = file.file_name().map_or_else(
                 || file.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
@@ -1032,6 +1251,70 @@ async fn cmd_import(runtime: &Runtime, command: ImportCommand, json_output: bool
             }
             Ok(())
         }
+        ImportCommand::Json {
+            file,
+            dry_run,
+            skip_existing,
+        } => {
+            let text = read_import_text(&file)?;
+            if dry_run {
+                let report = runtime
+                    .application
+                    .json_preview(&text, skip_existing)
+                    .await
+                    .context("validation de l'import JSON")?;
+                if json_output {
+                    print_json(&json!({
+                        "dry_run": true,
+                        "report": report,
+                    }))?;
+                } else {
+                    print_json_import_report(&report);
+                    println!("Simulation : aucune donnée n'a été écrite.");
+                }
+                return Ok(());
+            }
+            let report = runtime
+                .application
+                .import_json(&text, skip_existing)
+                .await
+                .context("import JSON")?;
+            if json_output {
+                print_json(&report)?;
+            } else {
+                print_json_import_report(&report);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_json_import_report(report: &genea_application::JsonImportReport) {
+    let stats = report.imported;
+    println!(
+        "Import JSON : {} personnes, {} événements, {} relations, {} sources, {} assertions, {} médias, {} liens médias.",
+        stats.people,
+        stats.events,
+        stats.relationships,
+        stats.sources,
+        stats.assertions,
+        stats.media,
+        stats.media_links
+    );
+    if report.skipped_existing > 0 {
+        println!(
+            "{} entités déjà présentes ignorées (--skip-existing).",
+            report.skipped_existing
+        );
+    }
+    for warning in report.warnings.iter().take(20) {
+        println!("  ! {warning}");
+    }
+    if report.warnings.len() > 20 {
+        println!(
+            "  … et {} autres avertissements",
+            report.warnings.len() - 20
+        );
     }
 }
 
@@ -1282,10 +1565,10 @@ async fn cmd_ai(config: &Config, command: AiCommand, json_output: bool) -> Resul
 // -------------------------------------------------------------------- helpers
 
 async fn resolve_person(application: &Application, query: &str) -> Result<PersonId> {
-    if let Ok(id) = PersonId::new(query) {
-        if application.get_person(&id).await?.is_some() {
-            return Ok(id);
-        }
+    if let Ok(id) = PersonId::new(query)
+        && application.get_person(&id).await?.is_some()
+    {
+        return Ok(id);
     }
     let page = application
         .search_people(query, 20)

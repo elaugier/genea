@@ -392,12 +392,12 @@ impl Relationship {
         if let Some(date) = &self.end_date {
             date.from.validate()?;
         }
-        if let (Some(start), Some(end)) = (&self.start_date, &self.end_date) {
-            if start.sort_key() > end.sort_key() {
-                return Err(DomainError::validation(
-                    "relationship start date is after its end date",
-                ));
-            }
+        if let (Some(start), Some(end)) = (&self.start_date, &self.end_date)
+            && start.sort_key() > end.sort_key()
+        {
+            return Err(DomainError::validation(
+                "relationship start date is after its end date",
+            ));
         }
         validate_optional_text("relationship notes", self.notes.as_deref())?;
         validate_metadata(&self.metadata)

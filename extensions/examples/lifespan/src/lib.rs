@@ -291,13 +291,12 @@ fn format_date(date: DateParts) -> String {
 
 fn age_in_years(birth: DateParts, death: DateParts) -> i32 {
     let mut years = death.year - birth.year;
-    if let (Some(birth_month), Some(death_month)) = (birth.month, death.month) {
-        if death_month < birth_month
+    if let (Some(birth_month), Some(death_month)) = (birth.month, death.month)
+        && (death_month < birth_month
             || (death_month == birth_month
-                && matches!((birth.day, death.day), (Some(birth_day), Some(death_day)) if death_day < birth_day))
-        {
-            years -= 1;
-        }
+                && matches!((birth.day, death.day), (Some(birth_day), Some(death_day)) if death_day < birth_day)))
+    {
+        years -= 1;
     }
     years.max(0)
 }

@@ -144,6 +144,21 @@ pub struct NewMedia {
     pub targets: Vec<MediaTarget>,
 }
 
+/// Reference to bytes already staged in the media store. The proposal contains
+/// metadata and a content hash, never the bytes themselves; acceptance verifies
+/// the hash again before recording the media metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedMedia {
+    pub kind: MediaKind,
+    pub file_name: String,
+    pub mime_type: String,
+    pub storage_key: String,
+    pub content_hash: String,
+    pub byte_size: u64,
+    pub caption: Option<String>,
+    pub targets: Vec<MediaTarget>,
+}
+
 /// A mutation proposed by the AI (or an extension) and subject to explicit
 /// human confirmation before it reaches application services.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +169,7 @@ pub enum ProposedMutation {
     CreateEvent(NewEvent),
     CreateSource(NewSource),
     CreateAssertion(NewAssertion),
+    CreateMedia(StagedMedia),
 }
 
 impl ProposedMutation {
@@ -182,6 +198,9 @@ impl ProposedMutation {
                     truncate(&command.proposition, 80)
                 )
             }
+            Self::CreateMedia(command) => {
+                format!("Associer le média « {} »", command.file_name)
+            }
         }
     }
 
@@ -193,6 +212,7 @@ impl ProposedMutation {
             Self::CreateEvent(_) => "create_event",
             Self::CreateSource(_) => "create_source",
             Self::CreateAssertion(_) => "create_assertion",
+            Self::CreateMedia(_) => "create_media",
         }
     }
 }

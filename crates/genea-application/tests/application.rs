@@ -367,3 +367,94 @@ async fn a_human_can_still_propose_then_approve_a_person() {
         .expect("found");
     assert_eq!(found.display_name(), "Camille Test");
 }
+
+#[tokio::test]
+async fn portable_json_export_import_round_trips_entities_and_media() {
+    let source = harness().await;
+    seed_demo(&source.application).await.expect("seed demo");
+    let json = source
+        .application
+        .export_json_with_media(true)
+        .await
+        .expect("portable export");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    assert_eq!(value["format_version"], 2);
+    assert!(value["media"][0]["data_base64"].is_string());
+
+    let restored = harness().await;
+    let preview = restored
+        .application
+        .json_preview(&json, false)
+        .await
+        .expect("preview");
+    assert_eq!(preview.imported.people, 9);
+    assert_eq!(preview.imported.media, 1);
+    assert_eq!(restored.application.stats().await.expect("stats").people, 0);
+
+    let report = restored
+        .application
+        .import_json(&json, false)
+        .await
+        .expect("json import");
+    assert_eq!(report.imported.people, 9);
+    assert_eq!(report.imported.events, 13);
+    assert_eq!(report.imported.relationships, 14);
+    assert_eq!(report.imported.sources, 3);
+    assert_eq!(report.imported.assertions, 4);
+    assert_eq!(report.imported.media, 1);
+
+    let stats = restored.application.stats().await.expect("stats");
+    assert_eq!(stats.people, 9);
+    assert_eq!(stats.events, 13);
+    assert_eq!(stats.relationships, 14);
+    assert_eq!(stats.sources, 3);
+    assert_eq!(stats.assertions, 4);
+    assert_eq!(stats.media, 1);
+
+    let media = restored
+        .application
+        .repository()
+        .list_media(genea_storage_api::PageRequest::first(10))
+        .await
+        .expect("media list")
+        .items
+        .into_iter()
+        .next()
+        .expect("restored media");
+    let bytes = restored
+        .application
+        .media_store()
+        .get(&media.storage_key)
+        .await
+        .expect("restored bytes");
+    assert_eq!(bytes.len() as u64, media.byte_size);
+
+    let second = restored
+        .application
+        .import_json(&json, true)
+        .await
+        .expect("idempotent reimport");
+    assert_eq!(second.imported.people, 0);
+    assert_eq!(second.skipped_existing, 44);
+    assert_eq!(restored.application.stats().await.expect("stats").people, 9);
+}
+
+#[tokio::test]
+async fn json_import_rejects_broken_references_before_writing() {
+    let source = harness().await;
+    seed_demo(&source.application).await.expect("seed demo");
+    let json = source
+        .application
+        .export_json_with_media(true)
+        .await
+        .expect("portable export");
+    let mut value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    value["people"] = serde_json::json!([]);
+    let broken = serde_json::to_string(&value).expect("serialize");
+
+    let restored = harness().await;
+    let result = restored.application.json_preview(&broken, false).await;
+    assert!(result.is_err(), "broken references must be rejected");
+    assert_eq!(restored.application.stats().await.expect("stats").people, 0);
+    assert_eq!(restored.application.stats().await.expect("stats").events, 0);
+}

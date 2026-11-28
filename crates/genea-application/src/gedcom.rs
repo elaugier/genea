@@ -32,10 +32,24 @@ use thiserror::Error;
 /// Maximum number of warnings retained. The total is still reported.
 const MAX_WARNINGS: usize = 500;
 
+/// Defensive parser limits. They are far above normal family files while
+/// preventing a malformed or hostile import from consuming unbounded CPU/RAM.
+pub const MAX_GEDCOM_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_GEDCOM_LINES: usize = 1_000_000;
+pub const MAX_GEDCOM_NODES: usize = 500_000;
+
 #[derive(Debug, Error)]
 pub enum GedcomError {
     #[error("le fichier ne contient aucun enregistrement de niveau 0")]
     Empty,
+    #[error(
+        "fichier GEDCOM trop volumineux ou trop complexe : {what} vaut {count}, limite {limit}"
+    )]
+    TooLarge {
+        what: &'static str,
+        count: usize,
+        limit: usize,
+    },
     #[error("la ligne {line} est invalide : {text}")]
     MalformedLine { line: usize, text: String },
 }
@@ -331,17 +345,19 @@ pub(crate) fn parse_gedcom_date(text: &str) -> Option<GenealogicalDate> {
             index = 1;
         }
         Some("BET") => {
-            if let Some(and) = cleaned.iter().position(|token| token == "AND") {
-                if and > 1 && and + 1 < cleaned.len() {
-                    range = Some((cleaned[1..and].to_vec(), cleaned[and + 1..].to_vec()));
-                }
+            if let Some(and) = cleaned.iter().position(|token| token == "AND")
+                && and > 1
+                && and + 1 < cleaned.len()
+            {
+                range = Some((cleaned[1..and].to_vec(), cleaned[and + 1..].to_vec()));
             }
         }
         Some("FROM") => {
-            if let Some(to) = cleaned.iter().position(|token| token == "TO") {
-                if to > 1 && to + 1 < cleaned.len() {
-                    range = Some((cleaned[1..to].to_vec(), cleaned[to + 1..].to_vec()));
-                }
+            if let Some(to) = cleaned.iter().position(|token| token == "TO")
+                && to > 1
+                && to + 1 < cleaned.len()
+            {
+                range = Some((cleaned[1..to].to_vec(), cleaned[to + 1..].to_vec()));
             }
         }
         _ => {}
@@ -431,12 +447,11 @@ impl Context<'_> {
     /// Raw `DATE` child value, following `@XREF@` pointers when possible.
     fn date_text_of(&self, node: usize) -> Option<String> {
         let raw = first_child_value(self.nodes, node, "DATE")?;
-        if let Some(xref) = pointer(&raw) {
-            if let Some(&target) = self.by_xref.get(&xref) {
-                if let Some(resolved) = first_child_value(self.nodes, target, "DATE") {
-                    return Some(resolved);
-                }
-            }
+        if let Some(xref) = pointer(&raw)
+            && let Some(&target) = self.by_xref.get(&xref)
+            && let Some(resolved) = first_child_value(self.nodes, target, "DATE")
+        {
+            return Some(resolved);
         }
         Some(raw)
     }
@@ -461,10 +476,10 @@ impl Context<'_> {
             .into_iter()
             .map(|note_node| {
                 let raw = self.nodes[note_node].value.trim().to_owned();
-                if let Some(note_xref) = pointer(&raw) {
-                    if let Some(&target) = self.by_xref.get(&note_xref) {
-                        return self.nodes[target].value.trim().to_owned();
-                    }
+                if let Some(note_xref) = pointer(&raw)
+                    && let Some(&target) = self.by_xref.get(&note_xref)
+                {
+                    return self.nodes[target].value.trim().to_owned();
                 }
                 raw
             })
@@ -647,10 +662,10 @@ fn extract_person(ctx: &mut Context<'_>, node: usize) {
             .flatten()
             .collect::<Vec<_>>()
             .join(" ");
-        if !composed.trim().is_empty() {
-            if let Ok(name) = PersonName::simple(composed) {
-                names.push(name);
-            }
+        if !composed.trim().is_empty()
+            && let Ok(name) = PersonName::simple(composed)
+        {
+            names.push(name);
         }
     }
     if names.is_empty() {
@@ -952,7 +967,29 @@ pub fn parse(
     now: DateTime<Utc>,
     import_name: &str,
 ) -> Result<ParsedGedcom, GedcomError> {
+    if text.len() > MAX_GEDCOM_BYTES {
+        return Err(GedcomError::TooLarge {
+            what: "taille en octets",
+            count: text.len(),
+            limit: MAX_GEDCOM_BYTES,
+        });
+    }
+    let line_count = text.lines().count();
+    if line_count > MAX_GEDCOM_LINES {
+        return Err(GedcomError::TooLarge {
+            what: "nombre de lignes",
+            count: line_count,
+            limit: MAX_GEDCOM_LINES,
+        });
+    }
     let (raw, mut warnings) = parse_raw_lines(text);
+    if raw.len() > MAX_GEDCOM_NODES {
+        return Err(GedcomError::TooLarge {
+            what: "nombre de lignes structurées",
+            count: raw.len(),
+            limit: MAX_GEDCOM_NODES,
+        });
+    }
     let (nodes, roots) = build_tree(&raw);
     // GEDCOM records live at level 0; a file without any is effectively empty.
     if !roots.iter().any(|&index| nodes[index].level == 0) {
@@ -1234,5 +1271,47 @@ mod tests {
 0 @F2@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n";
         let parsed = parse(text, now(), "x").expect("parse");
         assert_eq!(parsed.relationships.len(), 1);
+    }
+    #[test]
+    fn parser_rejects_oversized_or_pathological_inputs_before_extraction() {
+        let too_many_lines = format!(
+            "0 HEAD
+{}",
+            "1 X
+"
+            .repeat(MAX_GEDCOM_LINES)
+        );
+        let error = parse(&too_many_lines, now(), "huge.ged").expect_err("must fail");
+        assert!(matches!(error, GedcomError::TooLarge { .. }));
+
+        let mut no_level_zero = String::from(
+            "1 NAME Sans racine
+2 CONT suite
+",
+        );
+        no_level_zero.push_str(
+            "1 AUTRE encore
+",
+        );
+        let error = parse(&no_level_zero, now(), "bad.ged").expect_err("must fail");
+        assert!(matches!(error, GedcomError::Empty));
+    }
+
+    #[test]
+    fn malformed_lines_are_reported_with_line_numbers_without_stopping() {
+        let text = "0 HEAD
+??? invalide
+0 @I1@ INDI
+1 NAME Jean /Test/
+0 TRLR
+";
+        let parsed = parse(text, now(), "malformed.ged").expect("parse");
+        assert_eq!(parsed.people.len(), 1);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ligne 2") && warning.contains("niveau absent"))
+        );
     }
 }

@@ -56,3 +56,31 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --all-targets --locked
+
+  supply-chain:
+    name: Supply chain audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install audit tools
+        run: |
+          cargo install --locked cargo-audit
+          cargo install --locked cargo-deny
+
+      - name: Audit known vulnerabilities
+        run: cargo audit
+
+      - name: Check licenses, bans and sources
+        run: cargo deny check
+

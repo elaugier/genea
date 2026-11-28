@@ -24,7 +24,7 @@ Ce dépôt contient un MVP fonctionnel, pas une maquette :
 
 ## Démarrage rapide
 
-Prérequis : Rust 1.85 ou plus récent et un compilateur C pour `rusqlite`
+Prérequis : Rust 1.88 ou plus récent et un compilateur C pour `rusqlite`
 (`bundled`). Le reste ne demande ni GPU, ni service externe, ni modèle.
 
 ```powershell
@@ -83,7 +83,10 @@ anglaises et exerce le pipeline complet (outils, propositions, audit).
 | `genea export [-o fichier]` | exporte toutes les données structurées en JSON |
 | `genea export gedcom [-o fichier]` | exporte les données au format GEDCOM 5.5.1 |
 | `genea import gedcom <fichier>` | importe un GEDCOM 5.x (sous-ensemble, voir ci-dessous) |
+| `genea import json <fichier>` | restaure un export JSON genea versionné |
 | `genea backup <destination>` | sauvegarde cohérente de SQLite |
+| `genea restore <sauvegarde> --yes` | restaure une sauvegarde validée, après confirmation |
+| `genea support-bundle <fichier.json>` | écrit un diagnostic relisable sans contenu généalogique |
 | `genea ext list/call` | lit ou exécute une extension approuvée |
 | `genea ai status/chat` | état du fournisseur, conversation sans TUI |
 
@@ -252,10 +255,14 @@ data/genea.db        # SQLite en mode WAL, schéma versionné
 data/media/<xx>/<sha256>
 ```
 
-- L'export JSON décrit toutes les entités structurées ; les octets des médias
-  restent dans le magasin local.
+- L'export JSON décrit toutes les entités structurées ; `--include-media` ajoute
+  les octets des médias en base64 pour produire un fichier portable.
+- `genea import json` restaure ce format en transaction atomique ; `--dry-run`
+  valide sans écrire et `--skip-existing` ignore les entités déjà présentes.
 - `genea backup <fichier>` utilise la sauvegarde SQLite pour produire une copie
-  cohérente même pendant une écriture.
+  cohérente même pendant une écriture ; `genea restore <fichier> --yes` remplace
+  la base après validation et conserve la base précédente dans une copie
+  `*.pre-restore-*.bak`.
 - Chaque écriture est un `WriteBatch` atomique : opérations et entrées d'audit
   sont validées dans la même transaction.
 - Les mises à jour utilisent un numéro de révision ; une révision attendue
@@ -291,9 +298,18 @@ genea import gedcom export.ged --dry-run
 genea import gedcom export.ged --skip-existing
 ```
 
+L'import est volontairement borné avant analyse : 64 Mio, 1 000 000 de lignes
+et 500 000 lignes structurées maximum. Les lignes malformées sont signalées avec
+leur numéro lorsque l'analyse peut continuer ; un dépassement de limite ou
+l'absence totale d'enregistrement de niveau 0 rejette le fichier avant toute
+écriture. Ces limites protègent la machine locale contre les fichiers
+pathologiques tout en restant très au-dessus des arbres familiaux courants.
+
 Ce n'est pas une implémentation complète de la norme : `OBJE`, `SUBM`, les
 médias incorporés et la plupart des qualificatifs d'incertitude sont ignorés
-avec un avertissement. L'export GEDCOM est fourni symétriquement :
+avec un avertissement. La compatibilité exacte avec les exports de logiciels
+tiers dépend de leur fidélité au GEDCOM 5.x ; testez d'abord avec `--dry-run` et
+conservez le fichier d'origine. L'export GEDCOM est fourni symétriquement :
 
 ```powershell
 genea export gedcom export.ged
@@ -356,18 +372,19 @@ OS hôte. Deux images sont fournies dans `docker/` :
 ## Limites factuelles du MVP
 
 - L'interface web peut créer des propositions (personne, relation, événement,
-  source) et décider des propositions en attente (ADR 0007), jamais appliquer
-  une mutation directement : toute écriture reste soumise à confirmation
-  humaine. Les assertions ne sont pas encore proposables depuis le web. Les
-  médias ne sont pas téléversés depuis l'interface web : les octets seraient
-  une écriture directe et demandent une zone de dépôt auditée.
+  source, assertion) et décider des propositions en attente (ADR 0007), jamais
+  appliquer une mutation directement : toute écriture reste soumise à
+  confirmation humaine. Le téléversement web d'images/PDF écrit d'abord les
+  octets dans le magasin adressé par contenu, crée une proposition, puis
+  n'enregistre les métadonnées et le lien qu'après acceptation ; les blobs
+  rejetés ne sont pas encore nettoyés automatiquement.
 - L'orchestrateur consomme le streaming des fournisseurs qui le déclarent
   (`ai.streaming`) : les tours de conversation passent par `stream`, les
   deltas sont exposés via `Orchestrator::chat_streaming`. La CLI et l'onglet
   Assistant du web affichent la réponse progressivement ; la TUI affiche la
-  réponse complète une fois le tour terminé. L'onglet web garde la
-  conversation courante en mémoire : recharger la page perd le fil affiché,
-  même si les messages restent en base.
+  réponse complète une fois le tour terminé. L'onglet web liste les
+  conversations persistées et permet de reprendre leur historique après un
+  rechargement ; il n'existe pas encore de purge ou d'effacement dédié.
 - Il n'y a pas de moteur GGUF intégré : un modèle local doit être servi par
   `llama-server`, Ollama ou un service compatible.
 - L'import GEDCOM couvre un sous-ensemble (voir « Import GEDCOM ») ; l'export

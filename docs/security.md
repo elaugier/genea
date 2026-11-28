@@ -309,19 +309,25 @@ au compte.
   le jeton d'écriture. Le jeton n'est pas un contrôle d'accès.
 - Pas de bac à sable pour les extensions approuvées.
 - Pas de signature ni de vérification d'intégrité des manifestes.
-- Pas de limitation de débit ni de verrouillage de compte.
+- Pas d’authentification par compte ni de verrouillage de compte. Les écritures web ont une limitation de débit locale en mémoire (120 requêtes/minute, dont 12 tours de chat/minute), suffisante contre les boucles et la force brute simple mais pas contre un processus local déjà autorisé.
 - Pas de politique de rétention ou d'effacement automatique des conversations.
-  L'onglet Assistant conserve l'historique dans SQLite ; seul l'identifiant de
-  conversation courante reste en mémoire du navigateur.
-- L'import GEDCOM est disponible pour un sous-ensemble de la norme et suppose
-  un fichier de confiance ; il n'existe pas de limite de taille ni de défense
-  contre un fichier pathologique. Les médias ne sont pas importés ni téléversés
-  depuis l'interface web.
-- Le chat web n'a pas de limite de débit : un onglet peut enchaîner les tours
-  et les appels d'outils dans la limite `MAX_TOOL_ROUNDS` de l'orchestrateur.
+  L'onglet Assistant conserve l'historique dans SQLite et permet de reprendre
+  une conversation après rechargement ; il n'existe pas encore de purge ou
+  d'effacement dédié dans l'interface.
+- L'import GEDCOM reste limité à un sous-ensemble de la norme. Le parseur est
+  borné (64 Mio, 1 000 000 lignes, 500 000 lignes structurées) et rejette les
+  fichiers sans enregistrement de niveau 0, mais la compatibilité avec tous les
+  exports tiers n'est pas garantie. Les médias GEDCOM (`OBJE`) ne sont pas
+  importés. L'interface web permet désormais de téléverser des images/PDF vers
+  une zone de stockage intermédiaire, puis de n'enregistrer les métadonnées
+  qu'après acceptation humaine ; les blobs rejetés ne sont pas encore
+  automatiquement nettoyés.
+- Le chat web applique une limite de 12 tours/minute et l'orchestrateur borne
+  les appels d'outils à `MAX_TOOL_ROUNDS` ; ces garde-fous ne remplacent pas un
+  quota fournisseur ou une authentification.
 - `allow_remote_data` est un consentement global, pas une liste d'hôtes
   autorisés ; changez `base_url` avec la même prudence.
 
-Signaler une vulnérabilité : aucun canal de divulgation dédié n'est encore
-défini pour ce MVP. En attendant, documentez le problème avec une reproduction
-minimale et ne publiez pas de données généalogiques réelles.
+Signaler une vulnérabilité : la politique publique de divulgation est décrite
+dans [`SECURITY.md`](../SECURITY.md). Ne publiez jamais de données
+généalogiques réelles dans un rapport ou une reproduction.

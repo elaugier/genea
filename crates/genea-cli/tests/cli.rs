@@ -218,3 +218,73 @@ fn extension_listing_never_executes_and_calling_requires_approval() {
     // proves that manifest loading and the trust gate work without executing
     // anything.
 }
+
+#[test]
+fn portable_json_export_can_be_imported_into_a_fresh_project() {
+    let source = Project::new();
+    source.run_ok(&["init", "--demo"]);
+    let export_path = source.directory.path().join("portable.json");
+    source.run_ok(&[
+        "export",
+        "--include-media",
+        "--output",
+        export_path.to_str().expect("export path"),
+    ]);
+    let export: Value =
+        serde_json::from_str(&std::fs::read_to_string(&export_path).expect("read export"))
+            .expect("export JSON");
+    assert_eq!(export["format_version"], 2);
+    assert!(export["media"][0]["data_base64"].is_string());
+
+    let restored = Project::new();
+    restored.run_ok(&["init"]);
+    let export = export_path.to_str().expect("export path");
+    let dry_run = restored.json(&["import", "json", export, "--dry-run"]);
+    assert_eq!(dry_run["dry_run"], true);
+    assert_eq!(dry_run["report"]["imported"]["people"], 9);
+    let before = restored.json(&["people", "list", "--limit", "100"]);
+    assert_eq!(before["total"], 0);
+
+    restored.run_ok(&["import", "json", export]);
+    let after = restored.json(&["people", "list", "--limit", "100"]);
+    assert_eq!(after["total"], 9);
+
+    let second = restored.json(&["import", "json", export, "--skip-existing"]);
+    assert_eq!(second["imported"]["people"], 0);
+    assert!(second["skipped_existing"].as_u64().expect("skipped") >= 44);
+}
+
+#[test]
+fn restore_requires_confirmation_and_support_bundle_is_redacted() {
+    let project = Project::new();
+    project.run_ok(&["init", "--demo"]);
+    let backup = project.directory.path().join("backup.db");
+    project.run_ok(&["backup", backup.to_str().expect("backup path")]);
+
+    project.run_ok(&["people", "add", "Personne Après Sauvegarde"]);
+    let before = project.json(&["people", "list", "--limit", "100"]);
+    assert_eq!(before["total"], 10);
+
+    let refused = project.run(&["restore", backup.to_str().expect("backup path")]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--yes"));
+
+    project.run_ok(&["restore", backup.to_str().expect("backup path"), "--yes"]);
+    let after = project.json(&["people", "list", "--limit", "100"]);
+    assert_eq!(after["total"], 9);
+    assert!(
+        std::fs::read_dir(project.directory.path().join("data"))
+            .expect("data dir")
+            .filter_map(std::result::Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains("pre-restore"))
+    );
+
+    let bundle = project.directory.path().join("support.json");
+    project.run_ok(&["support-bundle", bundle.to_str().expect("bundle path")]);
+    let text = std::fs::read_to_string(&bundle).expect("bundle text");
+    let value: Value = serde_json::from_str(&text).expect("bundle JSON");
+    assert_eq!(value["format"], "genea-support-bundle");
+    assert_eq!(value["stats"]["people"], 9);
+    assert!(!text.contains("Aurélie Verdier"));
+    assert!(!text.contains("Créée par le test"));
+}

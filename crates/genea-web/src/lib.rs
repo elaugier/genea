@@ -11,11 +11,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -25,11 +27,11 @@ use axum::{Json, Router};
 use futures::stream;
 use genea_application::{
     Actor, Application, ApplicationError, NewEvent, NewRelationship, PersonSummary, ProposalView,
-    ProposedMutation,
+    ProposedMutation, StagedMedia,
 };
 use genea_domain::{
-    EntityKind, EventKind, EventParticipant, GenealogicalDate, MediaId, PersonId, Place,
-    RelationshipKind, RelationshipParticipant,
+    EntityKind, EventKind, EventParticipant, GenealogicalDate, MediaId, MediaKind, MediaTarget,
+    PersonId, Place, RelationshipKind, RelationshipParticipant,
 };
 use genea_orchestrator::{ChatOutcome, Orchestrator};
 use genea_storage_api::{Page, PageRequest, PersonFilter, ProposalStatus, SearchHit, StoreStats};
@@ -37,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -46,6 +49,15 @@ const APP_CSS: &str = include_str!("../static/app.css");
 
 /// Header carrying the write token on mutating requests.
 const WRITE_TOKEN_HEADER: &str = "x-genea-write";
+
+/// Browser payloads are small JSON mutations. Keeping a hard cap prevents a
+/// local process or malicious page that obtained a token from memory-exhausting
+/// the embedded server with an unbounded body.
+const MAX_WRITE_BODY_BYTES: usize = 256 * 1024;
+const MAX_MEDIA_BODY_BYTES: usize = 32 * 1024 * 1024;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const WRITE_RATE_LIMIT: u32 = 120;
+const CHAT_RATE_LIMIT: u32 = 12;
 
 #[derive(Debug, Error)]
 pub enum WebError {
@@ -65,6 +77,16 @@ struct WebState {
     orchestrator: Option<Arc<Orchestrator>>,
     /// Random token regenerated on every `router` call, i.e. every process.
     write_token: String,
+    /// In-memory fixed-window counters. This is intentionally process-local:
+    /// the server is single-user and loopback-only, so a small, dependency-free
+    /// limiter is sufficient to stop accidental loops and token brute force.
+    rate_limits: Mutex<HashMap<&'static str, RateWindow>>,
+}
+
+#[derive(Debug)]
+struct RateWindow {
+    started_at: Instant,
+    count: u32,
 }
 
 fn web_state(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>) -> Arc<WebState> {
@@ -72,6 +94,7 @@ fn web_state(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>) ->
         application,
         orchestrator,
         write_token: Uuid::new_v4().simple().to_string(),
+        rate_limits: Mutex::new(HashMap::new()),
     })
 }
 
@@ -94,7 +117,12 @@ fn build_router(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>)
         .route("/api/proposals", post(create_proposal))
         .route("/api/proposals/{id}/accept", post(accept_proposal))
         .route("/api/proposals/{id}/reject", post(reject_proposal))
+        .route(
+            "/api/media/propose",
+            post(propose_media).route_layer(DefaultBodyLimit::max(MAX_MEDIA_BODY_BYTES)),
+        )
         .route("/api/chat", post(chat))
+        .layer(DefaultBodyLimit::max(MAX_WRITE_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), write_guard));
     Router::new()
         .route("/", get(index))
@@ -108,6 +136,8 @@ fn build_router(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>)
         .route("/api/timeline", get(timeline))
         .route("/api/sources", get(sources))
         .route("/api/proposals", get(proposals))
+        .route("/api/conversations", get(conversations))
+        .route("/api/conversations/{id}", get(conversation_detail))
         .route("/api/write-token", get(write_token))
         .route("/api/search", get(search))
         .route("/api/audit", get(audit))
@@ -389,6 +419,39 @@ async fn proposals(
     Ok(Json(application.list_proposals(status).await?))
 }
 
+async fn conversations(
+    State(web): State<Arc<WebState>>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Page<genea_storage_api::Conversation>>, ApiError> {
+    let application = &web.application;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let mut page = application.list_conversations(limit).await?;
+    page.offset = query.offset.unwrap_or(0);
+    Ok(Json(page))
+}
+
+#[derive(Debug, Serialize)]
+struct ConversationDetail {
+    conversation: genea_storage_api::Conversation,
+    messages: Vec<genea_storage_api::Message>,
+}
+
+async fn conversation_detail(
+    State(web): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ConversationDetail>, ApiError> {
+    let application = &web.application;
+    let conversation = application
+        .get_conversation(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("conversation", &id))?;
+    let messages = application.conversation_messages(&id).await?;
+    Ok(Json(ConversationDetail {
+        conversation,
+        messages,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 struct SearchQuery {
     q: Option<String>,
@@ -582,6 +645,153 @@ async fn chat(
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
+// ------------------------------------------------------------------ media
+
+#[derive(Debug, Deserialize)]
+struct MediaProposalQuery {
+    target_kind: String,
+    target_id: String,
+    kind: Option<String>,
+    caption: Option<String>,
+}
+
+fn sniffed_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"%PDF-") {
+        Some("application/pdf")
+    } else {
+        None
+    }
+}
+
+fn media_kind_from_query(value: Option<&str>) -> Result<MediaKind, ApiError> {
+    MediaKind::from_code(value.unwrap_or("photograph"))
+        .map_err(|error| ApiError::bad_request(error.user_message()))
+}
+
+async fn ensure_media_target_exists(web: &WebState, target: &MediaTarget) -> Result<(), ApiError> {
+    let repository = web.application.repository();
+    let exists = match target {
+        MediaTarget::Person(id) => repository.get_person(id).await?.is_some(),
+        MediaTarget::Event(id) => repository.get_event(id).await?.is_some(),
+        MediaTarget::Source(id) => repository.get_source(id).await?.is_some(),
+        MediaTarget::Assertion(id) => repository.get_assertion(id).await?.is_some(),
+    };
+    if exists {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(target.kind(), target.id()))
+    }
+}
+
+/// Uploads media bytes into the content-addressed staging area and creates a
+/// pending proposal. The genealogical database is not modified at upload time;
+/// accepting the proposal records metadata and links, while rejecting it leaves
+/// only an unreferenced blob that can later be garbage-collected.
+async fn propose_media(
+    State(web): State<Arc<WebState>>,
+    Query(query): Query<MediaProposalQuery>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<ProposalView>), ApiError> {
+    let target = MediaTarget::from_parts(&query.target_kind, &query.target_id)
+        .map_err(|error| ApiError::bad_request(error.user_message()))?;
+    ensure_media_target_exists(&web, &target).await?;
+    let kind = media_kind_from_query(query.kind.as_deref())?;
+    let caption = query
+        .caption
+        .map(|caption| caption.trim().to_owned())
+        .filter(|caption| !caption.is_empty());
+
+    let mut file_name = None;
+    let mut mime_type = None;
+    let mut bytes = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| ApiError::bad_request(error.to_string()))?
+    {
+        if field.name() != Some("file") {
+            continue;
+        }
+        file_name = field.file_name().map(str::to_owned);
+        mime_type = field.content_type().map(str::to_owned);
+        bytes = Some(
+            field
+                .bytes()
+                .await
+                .map_err(|error| ApiError::bad_request(error.to_string()))?
+                .to_vec(),
+        );
+        break;
+    }
+    let file_name = file_name
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ApiError::bad_request("nom de fichier manquant"))?;
+    let mime_type = mime_type
+        .ok_or_else(|| ApiError::bad_request("type MIME du média manquant"))?
+        .to_ascii_lowercase();
+    let bytes = bytes.ok_or_else(|| ApiError::bad_request("fichier média manquant"))?;
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request("le fichier média est vide"));
+    }
+    if bytes.len() > MAX_MEDIA_BODY_BYTES {
+        return Err(ApiError::bad_request(
+            "le fichier média dépasse la limite de 32 Mio",
+        ));
+    }
+    let sniffed = sniffed_media_type(&bytes).ok_or_else(|| {
+        ApiError::bad_request("type de média non pris en charge ou contenu illisible")
+    })?;
+    if sniffed != mime_type {
+        return Err(ApiError::bad_request(format!(
+            "le contenu du fichier ({sniffed}) ne correspond pas au type déclaré ({mime_type})"
+        )));
+    }
+
+    let stored = web
+        .application
+        .media_store()
+        .put(genea_storage_api::PutMedia {
+            file_name: file_name.clone(),
+            mime_type: mime_type.clone(),
+            bytes,
+        })
+        .await?;
+    let mutation = ProposedMutation::CreateMedia(StagedMedia {
+        kind,
+        file_name,
+        mime_type,
+        storage_key: stored.key,
+        content_hash: stored.content_hash,
+        byte_size: stored.byte_size,
+        caption,
+        targets: vec![target],
+    });
+    let proposal = web
+        .application
+        .propose(
+            mutation,
+            None,
+            "Média téléversé depuis l’interface web locale ; validation humaine requise.",
+            &Actor::new("web:browser"),
+        )
+        .await?;
+    let view = web
+        .application
+        .proposal(&proposal.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("proposition", &proposal.id))?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
 // ------------------------------------------------------------------ writes
 
 /// Constant-time comparison; the token is local, but cheap to do right.
@@ -607,12 +817,51 @@ async fn write_guard(
     request: Request,
     next: Next,
 ) -> Response {
+    if let Some(response) = enforce_rate_limit(&web, request.uri().path()).await {
+        return response;
+    }
     if token_is_valid(request.headers(), &web) {
         next.run(request).await
     } else {
         warn!("rejected write request without a valid write token");
         forbidden("jeton d'écriture manquant ou invalide")
     }
+}
+
+async fn enforce_rate_limit(web: &WebState, path: &str) -> Option<Response> {
+    let (key, limit) = if path == "/api/chat" {
+        ("chat", CHAT_RATE_LIMIT)
+    } else {
+        ("writes", WRITE_RATE_LIMIT)
+    };
+    let now = Instant::now();
+    let mut limits = web.rate_limits.lock().await;
+    let window = limits.entry(key).or_insert_with(|| RateWindow {
+        started_at: now,
+        count: 0,
+    });
+    if now.duration_since(window.started_at) >= RATE_LIMIT_WINDOW {
+        window.started_at = now;
+        window.count = 0;
+    }
+    if window.count >= limit {
+        warn!(
+            key,
+            limit, "rejected write request over the local rate limit"
+        );
+        return Some(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "trop de requêtes ; réessayez dans une minute",
+                    "status": StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                })),
+            )
+                .into_response(),
+        );
+    }
+    window.count += 1;
+    None
 }
 
 fn token_is_valid(headers: &HeaderMap, web: &WebState) -> bool {

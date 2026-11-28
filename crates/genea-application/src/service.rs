@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use base64::Engine as _;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -12,16 +14,19 @@ use genea_storage_api::{
     PageRequest, PersonFilter, Proposal, ProposalStatus, ProposalStore, SearchHit, SearchProvider,
     StoreStats, WriteBatch, WriteOp,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::{debug, info};
 
 use crate::actor::Actor;
 use crate::clock::{Clock, IdGenerator, SystemClock, UuidGenerator};
 use crate::commands::{
     NewAssertion, NewEvent, NewMedia, NewPerson, NewRelationship, NewSource, ProposedMutation,
+    StagedMedia,
 };
 use crate::error::{AppResult, ApplicationError};
 use crate::gedcom::{ImportReport, ParsedGedcom};
+use crate::json_import::{JsonImportReport, JsonImportStats, PreparedJsonImport};
 use crate::types::{
     EventView, PersonDetail, PersonSummary, ProposalView, RelationshipView, TimelineEntry,
     TimelineView, TreeEdge, TreeNode, TreeView,
@@ -622,6 +627,563 @@ impl Application {
         Ok(report)
     }
 
+    // ----------------------------------------------------------- JSON import
+
+    /// Validates a JSON export and reports what would be imported. No entity
+    /// and no media byte is written. `skip_existing` is reflected in the
+    /// estimated counts so the CLI dry-run matches the real command.
+    pub async fn json_preview(
+        &self,
+        text: &str,
+        skip_existing: bool,
+    ) -> AppResult<JsonImportReport> {
+        let prepared = crate::json_import::prepare(text)?;
+        self.validate_json_import(&prepared).await?;
+        let mut warnings = self.validate_json_media_availability(&prepared).await?;
+        let mut report = JsonImportReport {
+            imported: JsonImportStats {
+                people: prepared.file.people.len(),
+                events: prepared.file.events.len(),
+                relationships: prepared.file.relationships.len(),
+                sources: prepared.file.sources.len(),
+                assertions: prepared.file.assertions.len(),
+                media: prepared.file.media.len(),
+                media_links: prepared
+                    .file
+                    .media
+                    .iter()
+                    .map(|entry| entry.targets.len())
+                    .sum(),
+            },
+            skipped_existing: 0,
+            warnings: Vec::new(),
+        };
+
+        if skip_existing {
+            for person in &prepared.file.people {
+                if self.repository.get_person(&person.id).await?.is_some() {
+                    report.skipped_existing += 1;
+                    report.imported.people = report.imported.people.saturating_sub(1);
+                }
+            }
+            for event in &prepared.file.events {
+                if self.repository.get_event(&event.id).await?.is_some() {
+                    report.skipped_existing += 1;
+                    report.imported.events = report.imported.events.saturating_sub(1);
+                }
+            }
+            for relationship in &prepared.file.relationships {
+                if self
+                    .repository
+                    .get_relationship(&relationship.id)
+                    .await?
+                    .is_some()
+                {
+                    report.skipped_existing += 1;
+                    report.imported.relationships = report.imported.relationships.saturating_sub(1);
+                }
+            }
+            for source in &prepared.file.sources {
+                if self.repository.get_source(&source.id).await?.is_some() {
+                    report.skipped_existing += 1;
+                    report.imported.sources = report.imported.sources.saturating_sub(1);
+                }
+            }
+            for assertion in &prepared.file.assertions {
+                if self
+                    .repository
+                    .get_assertion(&assertion.id)
+                    .await?
+                    .is_some()
+                {
+                    report.skipped_existing += 1;
+                    report.imported.assertions = report.imported.assertions.saturating_sub(1);
+                }
+            }
+            for entry in &prepared.file.media {
+                if self.repository.get_media(&entry.media.id).await?.is_some() {
+                    report.skipped_existing += 1;
+                    report.imported.media = report.imported.media.saturating_sub(1);
+                    report.imported.media_links = report
+                        .imported
+                        .media_links
+                        .saturating_sub(entry.targets.len());
+                }
+            }
+        }
+        report.warnings.append(&mut warnings);
+        Ok(report)
+    }
+
+    /// Imports a validated JSON export atomically. Media bytes embedded in a
+    /// v2 export are written to the content-addressed store before the database
+    /// transaction; if the transaction fails, newly written objects are removed
+    /// best-effort so no dangling database record can appear.
+    pub async fn import_json(
+        &self,
+        text: &str,
+        skip_existing: bool,
+    ) -> AppResult<JsonImportReport> {
+        let prepared = crate::json_import::prepare(text)?;
+        self.validate_json_import(&prepared).await?;
+        let now = self.clock.now();
+        let actor = "import:json";
+        let mut report = JsonImportReport::default();
+
+        let mut people = Vec::new();
+        for person in &prepared.file.people {
+            if skip_existing && self.repository.get_person(&person.id).await?.is_some() {
+                report.skipped_existing += 1;
+            } else {
+                people.push(person.clone());
+                report.imported.people += 1;
+            }
+        }
+        let mut events = Vec::new();
+        for event in &prepared.file.events {
+            if skip_existing && self.repository.get_event(&event.id).await?.is_some() {
+                report.skipped_existing += 1;
+            } else {
+                events.push(event.clone());
+                report.imported.events += 1;
+            }
+        }
+        let mut relationships = Vec::new();
+        for relationship in &prepared.file.relationships {
+            if skip_existing
+                && self
+                    .repository
+                    .get_relationship(&relationship.id)
+                    .await?
+                    .is_some()
+            {
+                report.skipped_existing += 1;
+            } else {
+                relationships.push(relationship.clone());
+                report.imported.relationships += 1;
+            }
+        }
+        let mut sources = Vec::new();
+        for source in &prepared.file.sources {
+            if skip_existing && self.repository.get_source(&source.id).await?.is_some() {
+                report.skipped_existing += 1;
+            } else {
+                sources.push(source.clone());
+                report.imported.sources += 1;
+            }
+        }
+        let mut assertions = Vec::new();
+        for assertion in &prepared.file.assertions {
+            if skip_existing
+                && self
+                    .repository
+                    .get_assertion(&assertion.id)
+                    .await?
+                    .is_some()
+            {
+                report.skipped_existing += 1;
+            } else {
+                assertions.push(assertion.clone());
+                report.imported.assertions += 1;
+            }
+        }
+        let mut media_entries = Vec::new();
+        for entry in &prepared.file.media {
+            if skip_existing && self.repository.get_media(&entry.media.id).await?.is_some() {
+                report.skipped_existing += 1;
+            } else {
+                media_entries.push(entry.clone());
+                report.imported.media += 1;
+                report.imported.media_links += entry.targets.len();
+            }
+        }
+
+        let mut staged_media = Vec::new();
+        let mut created_keys: Vec<String> = Vec::new();
+        for entry in media_entries {
+            let mut media = entry.media.clone();
+            if let Some(bytes) = prepared.media_bytes.get(media.id.as_str()) {
+                let existed_before = match self.media.exists(&media.storage_key).await {
+                    Ok(exists) => exists,
+                    Err(error) => {
+                        self.cleanup_media_keys(&created_keys).await;
+                        return Err(error.into());
+                    }
+                };
+                let stored = match self
+                    .media
+                    .put(genea_storage_api::PutMedia {
+                        file_name: media.file_name.clone(),
+                        mime_type: media.mime_type.clone(),
+                        bytes: bytes.clone(),
+                    })
+                    .await
+                {
+                    Ok(stored) => stored,
+                    Err(error) => {
+                        self.cleanup_media_keys(&created_keys).await;
+                        return Err(error.into());
+                    }
+                };
+                if stored.content_hash != media.content_hash || stored.byte_size != media.byte_size
+                {
+                    self.cleanup_media_keys(&created_keys).await;
+                    return Err(ApplicationError::InvalidInput(format!(
+                        "média {} : le magasin a produit une empreinte différente",
+                        media.id
+                    )));
+                }
+                if media.storage_key != stored.key {
+                    media.storage_key = stored.key.clone();
+                }
+                if !existed_before {
+                    created_keys.push(stored.key);
+                }
+            } else {
+                let bytes = match self.media.get(&media.storage_key).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.cleanup_media_keys(&created_keys).await;
+                        return Err(ApplicationError::InvalidInput(format!(
+                            "média {} sans octets intégrés et objet local indisponible ({error}). Réexportez avec --include-media.",
+                            media.id
+                        )));
+                    }
+                };
+                if let Err(error) = crate::json_import::validate_media_bytes(&media, &bytes) {
+                    self.cleanup_media_keys(&created_keys).await;
+                    return Err(error);
+                }
+                report.warnings.push(format!(
+                    "média {} restauré à partir des octets déjà présents localement",
+                    media.id
+                ));
+            }
+            staged_media.push((media, entry.targets));
+        }
+
+        let mut batch = WriteBatch::new();
+        for person in people {
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.json.person",
+                EntityKind::Person,
+                person.id.as_str(),
+                serde_json::json!({"name": person.display_name()}),
+            ));
+            batch.push(WriteOp::InsertPerson(person));
+        }
+        for source in sources {
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.json.source",
+                EntityKind::Source,
+                source.id.as_str(),
+                serde_json::json!({"title": source.title}),
+            ));
+            batch.push(WriteOp::InsertSource(source));
+        }
+        for event in events {
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.json.event",
+                EntityKind::Event,
+                event.id.as_str(),
+                serde_json::json!({"kind": event.kind.code()}),
+            ));
+            batch.push(WriteOp::InsertEvent(event));
+        }
+        for relationship in relationships {
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.json.relationship",
+                EntityKind::Relationship,
+                relationship.id.as_str(),
+                serde_json::json!({"kind": relationship.kind.code()}),
+            ));
+            batch.push(WriteOp::InsertRelationship(relationship));
+        }
+        for assertion in assertions {
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.json.assertion",
+                EntityKind::Assertion,
+                assertion.id.as_str(),
+                serde_json::json!({"subject": assertion.subject.code()}),
+            ));
+            batch.push(WriteOp::InsertAssertion(assertion));
+        }
+        for (media, targets) in staged_media {
+            batch.audit(AuditEntry::new(
+                now,
+                actor,
+                "import.json.media",
+                EntityKind::Media,
+                media.id.as_str(),
+                serde_json::json!({
+                    "file_name": media.file_name,
+                    "sha256": media.content_hash,
+                }),
+            ));
+            let media_id = media.id.clone();
+            batch.push(WriteOp::InsertMedia(media));
+            for target in targets {
+                batch.push(WriteOp::LinkMedia {
+                    media_id: media_id.clone(),
+                    target,
+                });
+            }
+        }
+
+        if let Err(error) = self.repository.commit(batch).await {
+            self.cleanup_media_keys(&created_keys).await;
+            return Err(error.into());
+        }
+        for kind in [
+            EntityKind::Person,
+            EntityKind::Event,
+            EntityKind::Relationship,
+            EntityKind::Source,
+            EntityKind::Assertion,
+            EntityKind::Media,
+        ] {
+            self.ui.publish(UiEvent::DataChanged {
+                kind,
+                id: "json-import".to_owned(),
+            });
+        }
+        info!(
+            people = report.imported.people,
+            events = report.imported.events,
+            relationships = report.imported.relationships,
+            sources = report.imported.sources,
+            assertions = report.imported.assertions,
+            media = report.imported.media,
+            skipped = report.skipped_existing,
+            "JSON import committed"
+        );
+        Ok(report)
+    }
+
+    async fn validate_json_import(&self, prepared: &PreparedJsonImport) -> AppResult<()> {
+        if let Some(schema_version) = prepared.file.schema_version {
+            let current = self.repository.schema_version().await?;
+            if schema_version > current {
+                return Err(ApplicationError::InvalidInput(format!(
+                    "le fichier utilise le schéma v{schema_version}, mais cette application ne connaît que la v{current}"
+                )));
+            }
+        }
+
+        let people: HashSet<String> = prepared
+            .file
+            .people
+            .iter()
+            .map(|person| person.id.to_string())
+            .collect();
+        let events: HashSet<String> = prepared
+            .file
+            .events
+            .iter()
+            .map(|event| event.id.to_string())
+            .collect();
+        let relationships: HashSet<String> = prepared
+            .file
+            .relationships
+            .iter()
+            .map(|relationship| relationship.id.to_string())
+            .collect();
+        let sources: HashSet<String> = prepared
+            .file
+            .sources
+            .iter()
+            .map(|source| source.id.to_string())
+            .collect();
+        let media: HashSet<String> = prepared
+            .file
+            .media
+            .iter()
+            .map(|entry| entry.media.id.to_string())
+            .collect();
+
+        for event in &prepared.file.events {
+            for participant in &event.participants {
+                if !self
+                    .json_person_exists(&participant.person_id, &people)
+                    .await?
+                {
+                    return Err(ApplicationError::InvalidInput(format!(
+                        "événement {} : participant inconnu {}",
+                        event.id, participant.person_id
+                    )));
+                }
+            }
+        }
+        for relationship in &prepared.file.relationships {
+            for participant in &relationship.participants {
+                if !self
+                    .json_person_exists(&participant.person_id, &people)
+                    .await?
+                {
+                    return Err(ApplicationError::InvalidInput(format!(
+                        "relation {} : participant inconnu {}",
+                        relationship.id, participant.person_id
+                    )));
+                }
+            }
+        }
+        for assertion in &prepared.file.assertions {
+            if !self
+                .json_subject_exists(&assertion.subject, &people, &events, &relationships, &media)
+                .await?
+            {
+                return Err(ApplicationError::InvalidInput(format!(
+                    "assertion {} : sujet inconnu {}",
+                    assertion.id,
+                    assertion.subject.code()
+                )));
+            }
+            for source_id in &assertion.source_ids {
+                if !self.json_source_exists(source_id, &sources).await? {
+                    return Err(ApplicationError::InvalidInput(format!(
+                        "assertion {} : source inconnue {source_id}",
+                        assertion.id
+                    )));
+                }
+            }
+        }
+        for entry in &prepared.file.media {
+            for target in &entry.targets {
+                let exists = match target {
+                    MediaTarget::Person(id) => self.json_person_exists(id, &people).await?,
+                    MediaTarget::Event(id) => self.json_event_exists(id, &events).await?,
+                    MediaTarget::Source(id) => self.json_source_exists(id, &sources).await?,
+                    MediaTarget::Assertion(id) => {
+                        if prepared
+                            .file
+                            .assertions
+                            .iter()
+                            .any(|assertion| assertion.id == *id)
+                        {
+                            true
+                        } else {
+                            self.repository.get_assertion(id).await?.is_some()
+                        }
+                    }
+                };
+                if !exists {
+                    return Err(ApplicationError::InvalidInput(format!(
+                        "média {} : cible inconnue {}:{}",
+                        entry.media.id,
+                        target.kind(),
+                        target.id()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_json_media_availability(
+        &self,
+        prepared: &PreparedJsonImport,
+    ) -> AppResult<Vec<String>> {
+        let mut local_only = 0_usize;
+        for entry in &prepared.file.media {
+            if prepared.media_bytes.contains_key(entry.media.id.as_str()) {
+                continue;
+            }
+            let bytes = self.media.get(&entry.media.storage_key).await.map_err(|error| {
+                ApplicationError::InvalidInput(format!(
+                    "média {} sans octets intégrés et objet local indisponible ({error}). Réexportez avec --include-media.",
+                    entry.media.id
+                ))
+            })?;
+            crate::json_import::validate_media_bytes(&entry.media, &bytes)?;
+            local_only += 1;
+        }
+        if local_only == 0 {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![format!(
+                "{local_only} média(s) reposent sur les octets déjà présents dans ce magasin local"
+            )])
+        }
+    }
+
+    async fn json_person_exists(
+        &self,
+        id: &PersonId,
+        imported: &HashSet<String>,
+    ) -> AppResult<bool> {
+        if imported.contains(id.as_str()) {
+            return Ok(true);
+        }
+        Ok(self.repository.get_person(id).await?.is_some())
+    }
+
+    async fn json_event_exists(&self, id: &EventId, imported: &HashSet<String>) -> AppResult<bool> {
+        if imported.contains(id.as_str()) {
+            return Ok(true);
+        }
+        Ok(self.repository.get_event(id).await?.is_some())
+    }
+
+    async fn json_source_exists(
+        &self,
+        id: &SourceId,
+        imported: &HashSet<String>,
+    ) -> AppResult<bool> {
+        if imported.contains(id.as_str()) {
+            return Ok(true);
+        }
+        Ok(self.repository.get_source(id).await?.is_some())
+    }
+
+    async fn json_media_exists(
+        &self,
+        id: &genea_domain::MediaId,
+        imported: &HashSet<String>,
+    ) -> AppResult<bool> {
+        if imported.contains(id.as_str()) {
+            return Ok(true);
+        }
+        Ok(self.repository.get_media(id).await?.is_some())
+    }
+
+    async fn json_subject_exists(
+        &self,
+        subject: &SubjectRef,
+        people: &HashSet<String>,
+        events: &HashSet<String>,
+        relationships: &HashSet<String>,
+        media: &HashSet<String>,
+    ) -> AppResult<bool> {
+        match subject {
+            SubjectRef::Person(id) => self.json_person_exists(id, people).await,
+            SubjectRef::Event(id) => self.json_event_exists(id, events).await,
+            SubjectRef::Relationship(id) => {
+                if relationships.contains(id.as_str()) {
+                    Ok(true)
+                } else {
+                    Ok(self.repository.get_relationship(id).await?.is_some())
+                }
+            }
+            SubjectRef::Media(id) => self.json_media_exists(id, media).await,
+        }
+    }
+
+    async fn cleanup_media_keys(&self, keys: &[String]) {
+        for key in keys {
+            let _ = self.media.delete(key).await;
+        }
+    }
+
     // ----------------------------------------------------------------- media
 
     pub async fn add_media(&self, command: NewMedia, actor: &Actor) -> AppResult<Media> {
@@ -682,6 +1244,74 @@ impl Application {
             let _ = self.media.delete(&stored.key).await;
             return Err(error.into());
         }
+        self.ui.publish(UiEvent::DataChanged {
+            kind: EntityKind::Media,
+            id: media.id.to_string(),
+        });
+        Ok(media)
+    }
+
+    /// Records metadata for bytes already staged in the media store. The hash
+    /// is verified again at acceptance time so a forged proposal cannot attach
+    /// unrelated bytes under a misleading name or type.
+    pub async fn create_staged_media(
+        &self,
+        command: StagedMedia,
+        actor: &Actor,
+    ) -> AppResult<Media> {
+        for target in &command.targets {
+            self.ensure_media_target(target).await?;
+        }
+        if command.targets.is_empty() {
+            return Err(ApplicationError::InvalidInput(
+                "un média doit être associé à au moins une entité".to_owned(),
+            ));
+        }
+        let bytes = self.media.get(&command.storage_key).await?;
+        let actual_hash = hex::encode(Sha256::digest(&bytes));
+        let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if actual_hash != command.content_hash || actual_size != command.byte_size {
+            return Err(ApplicationError::InvalidInput(
+                "le média mis en attente ne correspond plus au contenu proposé".to_owned(),
+            ));
+        }
+        let now = self.clock.now();
+        let media = Media::new(
+            genea_domain::MediaId::new(self.ids.next_id())?,
+            command.kind,
+            command.mime_type,
+            command.file_name,
+            command.storage_key,
+            command.content_hash,
+            command.byte_size,
+            command.caption,
+            now,
+        )?;
+        let mut batch = WriteBatch::new();
+        batch.push(WriteOp::InsertMedia(media.clone()));
+        for target in &command.targets {
+            batch.push(WriteOp::LinkMedia {
+                media_id: media.id.clone(),
+                target: target.clone(),
+            });
+        }
+        batch.audit(AuditEntry::new(
+            now,
+            actor.as_str(),
+            "media.create",
+            EntityKind::Media,
+            media.id.as_str(),
+            serde_json::json!({
+                "file_name": media.file_name,
+                "mime_type": media.mime_type,
+                "sha256": media.content_hash,
+                "staged": true,
+                "targets": command.targets.iter().map(|target| {
+                    format!("{}:{}", target.kind(), target.id())
+                }).collect::<Vec<_>>(),
+            }),
+        ));
+        self.repository.commit(batch).await?;
         self.ui.publish(UiEvent::DataChanged {
             kind: EntityKind::Media,
             id: media.id.to_string(),
@@ -923,6 +1553,9 @@ impl Application {
             }
             ProposedMutation::CreateAssertion(command) => {
                 self.create_assertion(command, actor).await?;
+            }
+            ProposedMutation::CreateMedia(command) => {
+                self.create_staged_media(command, actor).await?;
             }
         }
         Ok(())
@@ -1174,15 +1807,23 @@ impl Application {
     // ---------------------------------------------------------------- export
 
     pub async fn export(&self) -> AppResult<ExportBundle> {
+        self.export_with_media(false).await
+    }
+
+    /// Exports the structured store. When `include_media_bytes` is true, media
+    /// payloads are embedded as base64 and the format version is 2, making the
+    /// file portable to another machine. The default version-1 export remains
+    /// metadata-only and can only restore media already present locally.
+    pub async fn export_with_media(&self, include_media_bytes: bool) -> AppResult<ExportBundle> {
         let people = self.collect_people().await?;
         let events = self.collect_events().await?;
         let relationships = self.collect_relationships().await?;
         let sources = self.collect_sources().await?;
         let assertions = self.collect_assertions().await?;
-        let media = self.collect_media().await?;
+        let media = self.collect_media(include_media_bytes).await?;
         Ok(ExportBundle {
             format: "genea-json",
-            format_version: 1,
+            format_version: if include_media_bytes { 2 } else { 1 },
             schema_version: self.repository.schema_version().await?,
             generated_at: self.clock.now(),
             people,
@@ -1196,6 +1837,12 @@ impl Application {
 
     pub async fn export_json(&self) -> AppResult<String> {
         Ok(serde_json::to_string_pretty(&self.export().await?)?)
+    }
+
+    pub async fn export_json_with_media(&self, include_media_bytes: bool) -> AppResult<String> {
+        Ok(serde_json::to_string_pretty(
+            &self.export_with_media(include_media_bytes).await?,
+        )?)
     }
 
     /// GEDCOM 5.5.1 rendering of the whole store. Non-fatal conversion issues
@@ -1302,7 +1949,7 @@ impl Application {
         Ok(items)
     }
 
-    async fn collect_media(&self) -> AppResult<Vec<ExportMedia>> {
+    async fn collect_media(&self, include_media_bytes: bool) -> AppResult<Vec<ExportMedia>> {
         let mut offset = 0;
         let mut items = Vec::new();
         loop {
@@ -1313,7 +1960,17 @@ impl Application {
             let fetched = page.items.len();
             for media in page.items {
                 let targets = self.repository.targets_for_media(&media.id).await?;
-                items.push(ExportMedia { media, targets });
+                let data_base64 = if include_media_bytes {
+                    let bytes = self.media.get(&media.storage_key).await?;
+                    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+                } else {
+                    None
+                };
+                items.push(ExportMedia {
+                    media,
+                    targets,
+                    data_base64,
+                });
             }
             offset += u32::try_from(fetched).unwrap_or(u32::MAX);
             if fetched == 0 || u64::from(offset) >= page.total {
@@ -1424,10 +2081,14 @@ impl KindLabel for genea_domain::SiblingKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportMedia {
     pub media: Media,
     pub targets: Vec<MediaTarget>,
+    /// Base64-encoded bytes when the caller requested a portable export.
+    /// Omitted by the default structured-data export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
