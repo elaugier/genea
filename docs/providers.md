@@ -102,8 +102,8 @@ Une création demandée en langage naturel produit une **proposition**, pas une
 - tout service compatible OpenAI, local ou distant.
 
 Il ne contient **aucun moteur d'inférence GGUF**. Le chargement du modèle, la
-gestion du GPU et la quantification restent la responsabilité du serveur. Voir
-l'ADR [0003](adr/0003-openai-compatible-provider.md).
+gestion du GPU/NPU et la quantification restent la responsabilité du serveur.
+Voir l'ADR [0003](adr/0003-openai-compatible-provider.md).
 
 ### Configuration
 
@@ -142,6 +142,28 @@ streaming = true
   retombe sur `generate` sinon. Mettre `streaming = false` pour les points de
   terminaison qui refusent le paramètre `stream`.
 
+### Profils fournis
+
+Deux profils prêts à l'emploi sont versionnés dans `config/` :
+
+- `config/ollama-local.toml` : Ollama sur `127.0.0.1` avec `gemma4:e4b` ;
+- `config/mistral-cloud.toml` : API Mistral avec `ministral-8b-latest`.
+
+Ils sont prévus pour être utilisés en place depuis la racine du projet :
+
+```powershell
+genea --config config/ollama-local.toml ai status
+genea --config config/ollama-local.toml ai probe
+genea --config config/mistral-cloud.toml ai status
+genea --config config/mistral-cloud.toml ai probe
+```
+
+Leurs chemins de stockage pointent vers `../data` parce qu'ils résident dans
+`config/`. Si vous copiez l'un de ces fichiers ailleurs, adaptez les chemins.
+Le profil Mistral est un choix de commodité pour les machines dont le matériel
+ne suffit pas à faire tourner un modèle local ; il n'est pas un choix de
+confidentialité équivalent.
+
 ### `llama-server`
 
 ```powershell
@@ -172,6 +194,73 @@ model = "un-modele"
 
 Ollama n'exige pas de clé pour une instance locale ; laissez `api_key_env`
 absent. Les capacités d'appel d'outils dépendent du modèle choisi.
+
+Exemple avec `gemma4:e4b` sur la même machine :
+
+```powershell
+ollama pull gemma4:e4b
+ollama serve
+genea ai status
+genea ai probe
+genea ai chat "cherche Aurélie"
+```
+
+```toml
+[ai]
+provider = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "gemma4:e4b"
+allow_remote_data = false
+timeout_secs = 120
+max_context_tokens = 8192
+max_output_tokens = 1024
+temperature = 0.2
+tool_calling = true
+structured_output = false
+vision = false
+streaming = true
+```
+
+Le modèle n'est pas copié ni embarqué dans `genea` : il reste chargé et exécuté
+par Ollama. `genea` ne fait que lui parler par HTTP. `genea ai status` et
+`genea doctor` vérifient `/v1/models` ; si le nom configuré n'y apparaît pas,
+la connexion est signalée comme défaillante même lorsque le serveur répond.
+Exécutez ensuite `genea ai probe` : la présence du modèle ne garantit pas qu'il
+produise les appels d'outils structurés nécessaires à la recherche généalogique.
+`phi4-mini` peut être essayé de la même façon, mais ne doit être retenu que si
+la sonde passe avec votre version exacte d'Ollama ; dans nos tests, il écrivait
+un pseudo-appel en texte au lieu du champ `tool_calls`.
+
+Pour un serveur Ollama sur une autre machine du réseau local, par exemple
+`http://192.168.10.191:11434/v1`, il faut explicitement mettre
+`allow_remote_data = true`. Une adresse privée `192.168.x.x` n'est pas loopback :
+les requêtes quittent la machine. En HTTP simple, elles sont lisibles par un
+appareil capable d'observer ce réseau. Cette configuration peut être acceptable
+sur un réseau domestique maîtrisé, mais elle n'est pas équivalente à une
+exécution sur `127.0.0.1` ni à HTTPS.
+
+### API Mistral
+
+L'API Mistral est compatible avec l'adaptateur OpenAI. Le profil
+`config/mistral-cloud.toml` utilise `ministral-8b-latest`, qui passe la sonde
+d'appels d'outils dans nos tests. La clé doit être fournie par une variable
+d'environnement, par exemple `MISTRAL_API_KEY` :
+
+```dotenv
+MISTRAL_API_KEY=remplacez-par-votre-cle
+```
+
+La CLI charge `.env` depuis le répertoire courant au démarrage, sans remplacer
+les variables déjà définies. Si la variable choisie s'appelle autrement,
+modifiez `api_key_env` dans le profil. Ne mettez jamais la clé dans le TOML et
+ne committez jamais `.env`.
+
+Contrairement à Ollama local, ce choix envoie les conversations et les
+résultats des outils à un service cloud tiers, même en HTTPS. Il peut être
+pertinent sur une machine sans GPU/RAM suffisante, mais il implique d'accepter
+les conditions, la conservation, la localisation et la tarification de Mistral.
+`allow_remote_data = true` est donc obligatoire et doit être une décision de
+l'utilisateur, pas un défaut silencieux.
 
 ### Hôte distant et consentement
 
@@ -213,11 +302,27 @@ attente, que l'humain accepte ou rejette.
 
 ### Santé et erreurs
 
-`ModelProvider::health_check` interroge `GET <base_url>/models`. Dans le MVP,
-`genea doctor` vérifie le stockage et affiche les capacités déclarées du
-fournisseur, sans appeler `health_check` ; `genea ai status` affiche également
-les capacités déclarées sans contacter le serveur. Une intégration peut appeler
-`health_check` explicitement. Les erreurs sont typées :
+`ModelProvider::health_check` interroge `GET <base_url>/models` et vérifie que
+le modèle configuré y est annoncé. `genea ai status` et `genea doctor` utilisent
+ce contrôle : un serveur qui répond mais ne connaît pas le modèle configuré est
+signalé comme défaillant.
+
+Cette vérification ne suffit pas à prouver l'appel d'outils. Certains petits
+modèles annoncent la capacité `tools`, puis écrivent un pseudo-appel JSON ou du
+pseudo-code dans le texte au lieu du champ structuré `tool_calls`. Genea
+n'exécute volontairement pas ces pseudo-appels : interpréter du texte libre
+comme une commande serait fragile et dangereux. Utilisez :
+
+```powershell
+genea ai probe
+```
+
+La sonde demande une recherche fictive `person.search` sans exécuter l'outil ni
+lire la base. Elle réussit seulement si le modèle produit un vrai `tool_call`
+structuré. Choisissez pour Genea un modèle qui passe cette sonde, pas seulement
+un modèle présent dans `/models`.
+
+Les erreurs sont typées :
 
 - `Unavailable` : hôte distant sans consentement, service injoignable ;
 - `Unsupported` : capacité non déclarée (outils, format structuré, pièces

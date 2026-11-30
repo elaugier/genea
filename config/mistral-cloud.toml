@@ -1,0 +1,48 @@
+# Profil cloud : API Mistral.
+#
+# Ce profil envoie les conversations et les résultats d'outils au service
+# Mistral. Il peut être utile sur une machine sans GPU/RAM suffisante, mais il
+# ne préserve pas la confidentialité locale : n'utilisez ce choix qu'après
+# avoir accepté les conditions, la tarification et le traitement des données
+# du service. Voir docs/security.md.
+#
+# Utilisez ce fichier en place depuis la racine du projet, par exemple :
+#   genea --config config/mistral-cloud.toml ai status
+#   genea --config config/mistral-cloud.toml ai probe
+# Les chemins `../data` supposent que le fichier reste dans `config/`. Si vous
+# le copiez ailleurs, adaptez les chemins de stockage.
+
+[storage]
+database = "../data/genea.db"
+media = "../data/media"
+
+[web]
+address = "127.0.0.1:7777"
+
+[ai]
+provider = "openai"
+base_url = "https://api.mistral.ai/v1"
+model = "ministral-8b-latest"
+
+# Nom de la variable contenant la clé, jamais la clé elle-même. La CLI charge
+# `.env` depuis le répertoire courant si ce fichier existe ; une variable déjà
+# définie dans l'environnement n'est pas remplacée. Si votre variable s'appelle
+# APIKEY, remplacez la valeur ci-dessous par "APIKEY".
+api_key_env = "MISTRAL_API_KEY"
+
+# Obligatoire : ce fournisseur est distant, même en HTTPS.
+allow_remote_data = true
+
+timeout_secs = 60
+# Fenêtre volontairement conservative ; augmentez-la seulement après avoir
+# vérifié la limite exacte du modèle choisi et votre budget.
+max_context_tokens = 8192
+max_output_tokens = 1024
+temperature = 0.2
+tool_calling = true
+structured_output = false
+vision = false
+streaming = true
+
+[extensions]
+paths = []

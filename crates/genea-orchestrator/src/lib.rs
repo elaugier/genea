@@ -39,6 +39,7 @@ Tu es l'assistant généalogique local de genea. Tu réponds en français, de fa
 Règles absolues :
 - N'invente jamais de personne, de date, de lien, de lieu ou de source. Si une information manque, dis-le.
 - Utilise les outils fournis pour lire les données avant d'en parler. Ne cite que ce que les outils renvoient.
+- Quand un outil est nécessaire, utilise exclusivement le mécanisme structuré tool_calls ; n'écris jamais un appel d'outil en texte, JSON, code ou Markdown.
 - Toute écriture (person.create, relationship.create, event.create, source.create, source.attach) crée une proposition. Ne prétends jamais qu'elle est enregistrée : elle attend une confirmation humaine explicite.
 - Distingue les faits documentés, les hypothèses et les contradictions. Ne fusionne pas des assertions concurrentes.
 - Les identifiants sont opaques : réutilise exactement ceux renvoyés par les outils.
@@ -87,6 +88,12 @@ impl Orchestrator {
     #[must_use]
     pub fn provider_id(&self) -> &str {
         self.provider.id()
+    }
+
+    /// Checks that the configured provider is reachable and, when the backend
+    /// exposes a model list, that the configured model is actually available.
+    pub async fn health_check(&self) -> AiResult<()> {
+        self.provider.health_check().await
     }
 
     #[must_use]
@@ -153,13 +160,15 @@ impl Orchestrator {
             .application
             .conversation_messages(&conversation.id)
             .await?;
-        let mut messages = history
-            .iter()
-            .rev()
-            .take(MAX_HISTORY_MESSAGES)
-            .rev()
-            .map(to_chat_message)
-            .collect::<Vec<_>>();
+        let mut messages = vec![ChatMessage::system(SYSTEM_PROMPT)];
+        messages.extend(
+            history
+                .iter()
+                .rev()
+                .take(MAX_HISTORY_MESSAGES)
+                .rev()
+                .map(to_chat_message),
+        );
 
         self.persist(
             &conversation.id,

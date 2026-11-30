@@ -657,12 +657,37 @@ impl ModelProvider for OpenAiCompatibleProvider {
             .send()
             .await
             .map_err(|error| AiError::Transport(format!("model health check failed: {error}")))?;
-        if response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AiError::Provider(format!(
+                "model health check returned HTTP {status}"
+            )));
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|error| AiError::Transport(error.to_string()))?;
+        let value: Value = serde_json::from_str(&text).map_err(|error| {
+            AiError::Provider(format!(
+                "invalid /models response from model endpoint: {error}"
+            ))
+        })?;
+        let configured = self.capabilities.model.as_str();
+        let present = value
+            .get("data")
+            .and_then(Value::as_array)
+            .is_some_and(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| model.get("id"))
+                    .filter_map(Value::as_str)
+                    .any(|id| id == configured)
+            });
+        if present {
             Ok(())
         } else {
             Err(AiError::Provider(format!(
-                "model health check returned HTTP {}",
-                response.status()
+                "configured model {configured:?} is not listed by the model endpoint"
             )))
         }
     }
@@ -675,6 +700,56 @@ mod tests {
 
     fn provider(config: OpenAiConfig) -> OpenAiCompatibleProvider {
         OpenAiCompatibleProvider::new(config).expect("provider")
+    }
+
+    async fn spawn_models_server(body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("local address");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0_u8; 4096];
+            let _ = socket.read(&mut buffer).await.expect("read request");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+        format!("http://{address}/v1")
+    }
+
+    #[tokio::test]
+    async fn health_check_accepts_the_configured_model_when_listed() {
+        let base_url = spawn_models_server(
+            r#"{"object":"list","data":[{"id":"phi4-mini:latest"},{"id":"autre"}]}"#,
+        )
+        .await;
+        let provider = provider(OpenAiConfig {
+            base_url,
+            model: "phi4-mini:latest".to_owned(),
+            ..OpenAiConfig::default()
+        });
+        provider.health_check().await.expect("healthy provider");
+    }
+
+    #[tokio::test]
+    async fn health_check_rejects_a_missing_configured_model() {
+        let base_url = spawn_models_server(r#"{"object":"list","data":[{"id":"autre"}]}"#).await;
+        let provider = provider(OpenAiConfig {
+            base_url,
+            model: "phi4-mini:latest".to_owned(),
+            ..OpenAiConfig::default()
+        });
+        let error = provider.health_check().await.expect_err("missing model");
+        assert!(error.to_string().contains("phi4-mini:latest"));
     }
 
     #[test]

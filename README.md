@@ -22,6 +22,71 @@ Ce dépôt contient un MVP fonctionnel, pas une maquette :
 - fournisseur de modèle déterministe hors ligne et adaptateur compatible
   OpenAI pour `llama-server`, Ollama ou une API distante consentie.
 
+## L'IA est-elle embarquée ?
+
+Non. `genea` ne contient ni modèle de langage ni moteur GGUF dans son binaire.
+Le fournisseur `fake`, actif par défaut, est seulement un moteur de règles de
+test : ce n'est pas une IA. Pour utiliser un vrai modèle local comme
+`gemma4:e4b`, il faut le servir séparément avec Ollama ou `llama-server`, puis
+configurer l'adaptateur compatible OpenAI de `genea`. Le modèle peut donc être
+local et hors Internet, mais il reste un processus externe à `genea`.
+
+Exemple Ollama sur la même machine :
+
+```powershell
+ollama pull gemma4:e4b
+ollama serve
+```
+
+```toml
+[ai]
+provider = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "gemma4:e4b"
+allow_remote_data = false
+```
+
+Puis vérifiez non seulement la connexion, mais la capacité réelle d'appel
+d'outils :
+
+```powershell
+genea ai status
+genea ai probe
+```
+
+La sonde n'exécute aucun outil et ne lit pas la base ; elle vérifie seulement
+que le modèle produit un `tool_call` structuré. Un modèle peut répondre en
+texte et pourtant être inutilisable pour l'assistant généalogique s'il écrit
+un pseudo-appel au lieu de ce champ structuré. Ce point est important pour les
+petits modèles : ne retenez un modèle comme `phi4-mini` que si cette sonde
+passe réellement avec votre version d'Ollama.
+
+Si Ollama tourne sur une autre machine du réseau, même privée, `base_url` n'est
+plus loopback : `allow_remote_data = true` devient obligatoire. En HTTP simple,
+les conversations et résultats d'outils circulent alors en clair sur ce réseau
+local ; ne le faites que sur un réseau que vous contrôlez. Voir
+[`docs/providers.md`](docs/providers.md) et [`docs/security.md`](docs/security.md).
+
+Deux profils prêts à l'emploi sont fournis :
+
+- [`config/ollama-local.toml`](config/ollama-local.toml) : modèle local
+  `gemma4:e4b` via Ollama, choix recommandé pour la confidentialité ;
+- [`config/mistral-cloud.toml`](config/mistral-cloud.toml) : API Mistral,
+  utile sur une machine sans GPU/RAM suffisante, mais les conversations et
+  résultats d'outils partent alors chez un service tiers et l'usage peut être
+  facturé.
+
+Exemples de vérification :
+
+```powershell
+genea --config config/ollama-local.toml ai probe
+genea --config config/mistral-cloud.toml ai probe
+```
+
+Le choix du fournisseur appartient à l'utilisateur. `genea` ne pilote ni GPU,
+ni NPU : il parle HTTP à un serveur de modèle ; l'utilisation éventuelle du
+GPU/NPU dépend de ce serveur et de son backend.
+
 ## Démarrage rapide
 
 Prérequis : Rust 1.88 ou plus récent et un compilateur C pour `rusqlite`
@@ -70,7 +135,7 @@ anglaises et exerce le pipeline complet (outils, propositions, audit).
 | Commande | Rôle |
 | --- | --- |
 | `genea init [--demo]` | crée la configuration, la base et les médias |
-| `genea doctor` | vérifie configuration et stockage, affiche les capacités du fournisseur |
+| `genea doctor` | vérifie stockage, connectivité du fournisseur et présence du modèle configuré |
 | `genea demo` | charge le jeu fictif (refusé si des personnes existent) |
 | `genea tui` | ouvre l'interface terminal |
 | `genea serve [--address 127.0.0.1:7777]` | démarre l'interface web locale |
@@ -88,7 +153,7 @@ anglaises et exerce le pipeline complet (outils, propositions, audit).
 | `genea restore <sauvegarde> --yes` | restaure une sauvegarde validée, après confirmation |
 | `genea support-bundle <fichier.json>` | écrit un diagnostic relisable sans contenu généalogique |
 | `genea ext list/call` | lit ou exécute une extension approuvée |
-| `genea ai status/chat` | état du fournisseur, conversation sans TUI |
+| `genea ai status/probe/chat` | état du fournisseur, sonde d'outils, conversation sans TUI |
 
 Options globales : `--config <fichier>` (par défaut `./genea.toml` s'il
 existe), `--json` et `--verbose`. Les messages destinés à l'utilisateur sont en
@@ -171,8 +236,23 @@ paths = []
 ```
 
 Aucun secret n'est stocké dans le fichier : `api_key_env` désigne une variable
-d'environnement. Contacter un hôte de modèle non loopback exige
+d'environnement. Au démarrage, la CLI charge aussi un fichier `.env` présent
+dans le répertoire courant ; les variables déjà définies dans l'environnement
+ne sont pas remplacées. `.env` est ignoré par Git et ne doit jamais être
+commité. Contacter un hôte de modèle non loopback exige
 `allow_remote_data = true`, après lecture de [`docs/security.md`](docs/security.md).
+
+Pour Mistral, par exemple, `.env` peut contenir :
+
+```dotenv
+MISTRAL_API_KEY=remplacez-par-votre-cle
+```
+
+puis :
+
+```powershell
+genea --config config/mistral-cloud.toml ai status
+```
 
 Configuration locale avec `llama-server` :
 

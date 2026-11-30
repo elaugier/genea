@@ -16,7 +16,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use config::{AiConfig, Config};
-use genea_ai_api::{ModelCapabilities, ModelProvider};
+use genea_ai_api::{ChatMessage, GenerateRequest, ModelCapabilities, ModelProvider, ToolSpec};
 use genea_ai_fake::FakeProvider;
 use genea_ai_openai::{OpenAiCompatibleProvider, OpenAiConfig};
 use genea_application::gedcom::MAX_GEDCOM_BYTES;
@@ -31,7 +31,7 @@ use genea_domain::{
 };
 use genea_extensions::{ExtensionHost, ExtensionManifest, TrustDecision};
 use genea_media_local::LocalMediaStore;
-use genea_orchestrator::Orchestrator;
+use genea_orchestrator::{Orchestrator, SYSTEM_PROMPT};
 use genea_storage_api::{GenealogyRepository, ProposalStatus};
 use genea_storage_sqlite::SqliteStore;
 use serde::Serialize;
@@ -313,6 +313,8 @@ struct ExtCallArgs {
 enum AiCommand {
     /// Affiche le fournisseur, le modèle et ses capacités.
     Status,
+    /// Teste si le modèle émet un appel d'outil structuré compatible avec genea.
+    Probe,
     /// Envoie un message sans interface terminal.
     Chat {
         message: String,
@@ -335,6 +337,9 @@ async fn main() -> Result<()> {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .try_init();
+    if Path::new(".env").is_file() {
+        dotenvy::from_path(".env").context("chargement de .env")?;
+    }
     run(cli).await
 }
 
@@ -725,6 +730,14 @@ async fn cmd_doctor(config: &Config, json_output: bool) -> Result<()> {
     if let Err(error) = runtime.application.health_check().await {
         problems.push(format!("santé du stockage : {error}"));
     }
+    let provider_error = match runtime.orchestrator.health_check().await {
+        Ok(()) => None,
+        Err(error) => {
+            let message = format!("santé du fournisseur IA : {error}");
+            problems.push(message.clone());
+            Some(message)
+        }
+    };
     let capabilities = runtime.orchestrator.capabilities().clone();
     let mut extensions = Vec::new();
     for path in &config.extensions.paths {
@@ -758,6 +771,10 @@ async fn cmd_doctor(config: &Config, json_output: bool) -> Result<()> {
             "media": config.storage.media,
             "stats": stats,
             "provider": capabilities,
+            "provider_health": {
+                "ok": provider_error.is_none(),
+                "error": provider_error.clone(),
+            },
             "extensions": extensions,
             "problems": problems,
         }))?;
@@ -784,6 +801,10 @@ async fn cmd_doctor(config: &Config, json_output: bool) -> Result<()> {
             oui_non(capabilities.tool_calling),
             oui_non(capabilities.structured_output)
         );
+        match &provider_error {
+            None => println!("Connexion au fournisseur : opérationnelle."),
+            Some(error) => println!("Connexion au fournisseur : {error}"),
+        }
         if extensions.is_empty() {
             println!("Extensions configurées : aucune.");
         } else {
@@ -1467,11 +1488,82 @@ async fn cmd_ext(config: &Config, command: ExtCommand, json_output: bool) -> Res
 
 async fn cmd_ai(config: &Config, command: AiCommand, json_output: bool) -> Result<()> {
     match command {
+        AiCommand::Probe => {
+            let provider = build_provider(&config.ai)?;
+            let tool = ToolSpec {
+                name: "person.search".to_owned(),
+                description: "Search people by name. Use this instead of answering from memory."
+                    .to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Name to search"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }),
+            };
+            let prompt = "cherche Aurélie";
+            let request = GenerateRequest::new(vec![
+                ChatMessage::system(SYSTEM_PROMPT),
+                ChatMessage::user(prompt),
+            ])
+            .with_tools(vec![tool]);
+            let response = provider.generate(request).await?;
+            let structured_call =
+                response.message.tool_calls.iter().any(|call| {
+                    call.name == "person.search" && call.arguments["query"].is_string()
+                });
+            let preview = response
+                .message
+                .content
+                .chars()
+                .take(240)
+                .collect::<String>();
+            let output = json!({
+                "ok": structured_call,
+                "provider": provider.id(),
+                "model": provider.capabilities().model,
+                "probe": "person.search",
+                "structured_tool_calls": response.message.tool_calls.len(),
+                "content_preview": preview,
+            });
+            if json_output {
+                print_json(&output)?;
+            } else if structured_call {
+                println!("Sonde IA : réussie — le modèle émet un appel structuré person.search.");
+            } else {
+                println!(
+                    "Sonde IA : échec — le modèle n'a pas émis d'appel structuré person.search."
+                );
+                if !preview.is_empty() {
+                    println!("Début de réponse texte : {preview}");
+                }
+            }
+            if structured_call {
+                Ok(())
+            } else {
+                bail!(
+                    "le modèle configuré ne produit pas d'appel d'outil structuré compatible avec genea"
+                )
+            }
+        }
         AiCommand::Status => {
             let provider = build_provider(&config.ai)?;
+            let health_error = provider
+                .health_check()
+                .await
+                .err()
+                .map(|error| error.to_string());
             let capabilities: &ModelCapabilities = provider.capabilities();
             if json_output {
-                print_json(capabilities)?;
+                let mut output = serde_json::to_value(capabilities)?;
+                output["health"] = json!({
+                    "ok": health_error.is_none(),
+                    "error": health_error.clone(),
+                });
+                print_json(&output)?;
             } else {
                 println!("Fournisseur : {}", capabilities.provider_id);
                 println!("Modèle : {}", capabilities.model);
@@ -1500,6 +1592,10 @@ async fn cmd_ai(config: &Config, command: AiCommand, json_output: bool) -> Resul
                         config.ai.base_url,
                         oui_non(config.ai.allow_remote_data)
                     );
+                    match &health_error {
+                        None => println!("Connexion : opérationnelle, modèle annoncé présent."),
+                        Some(error) => println!("Connexion : {error}"),
+                    }
                 }
             }
             Ok(())

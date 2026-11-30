@@ -20,14 +20,20 @@ address = "127.0.0.1:7777"
 provider = "fake"
 
 # Racine de l'API, sans slash final. Exemples :
-#   llama-server : http://127.0.0.1:8080/v1
-#   Ollama       : http://127.0.0.1:11434/v1
-#   OpenAI       : https://api.openai.com/v1 (nécessite allow_remote_data)
+#   llama-server        : http://127.0.0.1:8080/v1
+#   Ollama local        : http://127.0.0.1:11434/v1 (model = "gemma4:e4b")
+#   Ollama réseau local : http://192.168.x.x:11434/v1 (nécessite allow_remote_data)
+#   Mistral cloud       : https://api.mistral.ai/v1 (nécessite allow_remote_data)
+#   OpenAI              : https://api.openai.com/v1 (nécessite allow_remote_data)
+# Un modèle comme phi4-mini est servi par Ollama/llama-server ; il n'est pas
+# embarqué dans le binaire genea. Deux profils complets sont aussi fournis :
+# config/ollama-local.toml et config/mistral-cloud.toml.
 base_url = "http://127.0.0.1:8080/v1"
 model = "local-model"
 
 # Nom de la variable d'environnement qui contient la clé. Ne mettez jamais la
-# clé elle-même dans ce fichier.
+# clé elle-même dans ce fichier. La CLI peut compléter l'environnement depuis
+# un `.env` non commité du répertoire courant.
 api_key_env = "GENEA_API_KEY"
 
 # Doit rester false pour un hôte loopback. Obligatoire (et à n'activer qu'en

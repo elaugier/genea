@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use genea_ai_api::{
     AiError, AiResult, EventStream, GenerateRequest, GenerateResponse, ModelCapabilities,
-    ModelProvider,
+    ModelProvider, Role,
 };
 use genea_ai_fake::FakeProvider;
 use genea_application::demo::seed_demo;
@@ -53,6 +53,75 @@ fn tool_names(outcome: &ChatOutcome) -> Vec<&str> {
         .iter()
         .map(|trace| trace.name.as_str())
         .collect()
+}
+
+struct RecordingFake {
+    provider: FakeProvider,
+    capabilities: ModelCapabilities,
+    requests: Arc<Mutex<Vec<GenerateRequest>>>,
+}
+
+#[async_trait]
+impl ModelProvider for RecordingFake {
+    fn id(&self) -> &'static str {
+        "fake-recording"
+    }
+
+    fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    async fn generate(&self, request: GenerateRequest) -> AiResult<GenerateResponse> {
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(request.clone());
+        self.provider.generate(request).await
+    }
+}
+
+#[tokio::test]
+async fn every_model_turn_starts_with_the_genea_system_prompt() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite"));
+    let application = Arc::new(Application::new(
+        store.clone(),
+        Arc::new(
+            LocalMediaStore::open(directory.path().join("media"))
+                .await
+                .expect("media"),
+        ),
+        store.clone(),
+        store.clone(),
+        store,
+    ));
+    application.migrate().await.expect("migrate");
+
+    let mut capabilities = FakeProvider::new().capabilities().clone();
+    capabilities.provider_id = "fake-recording".to_owned();
+    capabilities.streaming = false;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let orchestrator = Orchestrator::new(
+        application,
+        Arc::new(RecordingFake {
+            provider: FakeProvider::new(),
+            capabilities,
+            requests: Arc::clone(&requests),
+        }),
+    );
+
+    orchestrator
+        .chat(None, "bonjour")
+        .await
+        .expect("chat must succeed");
+    let requests = requests.lock().expect("requests");
+    let first = requests
+        .first()
+        .and_then(|request| request.messages.first())
+        .expect("first message");
+    assert_eq!(first.role, Role::System);
+    assert!(first.content.contains("N'invente jamais"));
+    assert!(first.content.contains("Utilise les outils"));
 }
 
 #[tokio::test]

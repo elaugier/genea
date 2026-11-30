@@ -44,8 +44,12 @@ actuelle, mais elle ne réécrit pas les sauvegardes, exports ou copies déjà
 créés : ces fichiers peuvent toujours contenir la donnée purgée.
 
 Le fichier `genea.toml` ne contient aucun secret. La clé d'API est lue dans la
-variable d'environnement nommée par `ai.api_key_env`. Elle n'est jamais écrite
-dans la base, dans l'export ou dans les journaux.
+variable d'environnement nommée par `ai.api_key_env`. Au démarrage, la CLI peut
+compléter l'environnement depuis un fichier `.env` du répertoire courant, sans
+remplacer les variables déjà définies. Ce fichier est ignoré par Git, mais il
+reste un fichier sensible en clair : protégez-le par les droits du compte et ne
+le copiez pas dans une sauvegarde non chiffrée. La clé n'est jamais écrite
+dans la base, dans l'export ou dans les journaux applicatifs.
 
 ## Interface web
 
@@ -188,6 +192,21 @@ Cela peut inclure des données personnelles de personnes vivantes. N'activez
 cette option qu'avec un service dont les conditions, la conservation et la
 localisation vous conviennent. Utilisez HTTPS pour un hôte distant.
 
+HTTPS protège le transport, mais ne rend pas un service cloud local ou privé :
+avec une API comme Mistral, le fournisseur reçoit le contenu nécessaire à la
+génération et peut appliquer ses propres règles de conservation, de traitement
+et de facturation. Pour des données très sensibles ou concernant des personnes
+vivantes, un modèle servi sur `127.0.0.1` reste le choix le plus protecteur.
+
+Une machine du réseau local (`192.168.x.x`, `10.x.x.x`, `172.16.x.x`…) est
+aussi un hôte distant au sens de cette règle : seules les adresses loopback
+sont considérées locales. Ollama en HTTP simple sur le réseau domestique ne
+chiffre pas les requêtes ; un autre appareil capable d'observer le réseau peut
+lire les prompts et les réponses. Cette configuration peut être acceptée
+explicitement sur un réseau privé maîtrisé, mais il ne faut pas la présenter
+comme un chiffrement ou une isolation. Pour un réseau moins sûr, utilisez un
+tunnel SSH vers `127.0.0.1` ou un point de terminaison HTTPS.
+
 L'URL de base est validée : schéma `http` ou `https` uniquement, hôte présent.
 Un certificat invalide provoque une erreur de transport ; il n'existe pas
 d'option pour désactiver la vérification TLS.
@@ -199,8 +218,10 @@ d'option pour désactiver la vérification TLS.
   configuré.
 - Elle n'apparaît pas dans les messages d'erreur produits par l'application.
 - Évitez de la passer sur la ligne de commande, où elle serait visible dans
-  l'historique du shell. Préférez une variable d'environnement de session ou un
-  gestionnaire de secrets.
+  l'historique du shell. Préférez une variable d'environnement de session, un
+  fichier `.env` local non commité ou un gestionnaire de secrets.
+- `.env` n'est lu que depuis le répertoire courant au démarrage de la CLI. Les
+  variables déjà présentes dans l'environnement ne sont pas remplacées.
 
 ### Journaux
 

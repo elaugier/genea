@@ -27,6 +27,7 @@ impl Project {
         let mut command = Command::new(binary());
         command.arg("--config").arg(&self.config);
         command.args(arguments);
+        command.current_dir(self.directory.path());
         command.output().expect("run genea")
     }
 
@@ -177,6 +178,49 @@ fn export_and_backup_produce_usable_files() {
     project.run_ok(&["backup", backup_path.to_str().expect("backup path")]);
     assert!(backup_path.is_file());
     assert!(std::fs::metadata(&backup_path).expect("metadata").len() > 0);
+}
+
+#[test]
+fn dotenv_in_project_directory_can_supply_api_key_variable() {
+    let project = Project::new();
+    project.run_ok(&["init"]);
+    std::fs::write(
+        &project.config,
+        r#"[storage]
+database = "data/genea.db"
+media = "data/media"
+
+[web]
+address = "127.0.0.1:7777"
+
+[ai]
+provider = "openai"
+base_url = "http://127.0.0.1:9/v1"
+model = "test-model"
+api_key_env = "GENEA_TEST_DOTENV_KEY"
+allow_remote_data = false
+timeout_secs = 1
+max_context_tokens = 4096
+max_output_tokens = 128
+tool_calling = true
+structured_output = false
+vision = false
+streaming = false
+
+[extensions]
+paths = []
+"#,
+    )
+    .expect("write openai config");
+    std::fs::write(
+        project.directory.path().join(".env"),
+        "GENEA_TEST_DOTENV_KEY=dotenv-test-value\n",
+    )
+    .expect("write .env");
+
+    let bundle = project.directory.path().join("support.json");
+    project.run_ok(&["support-bundle", bundle.to_str().expect("bundle path")]);
+    assert!(bundle.is_file());
 }
 
 #[test]

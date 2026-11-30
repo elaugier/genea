@@ -1,0 +1,37 @@
+# Profil local : Ollama servant gemma4:e4b sur la même machine.
+#
+# Utilisez ce fichier en place depuis la racine du projet, par exemple :
+#   genea --config config/ollama-local.toml ai status
+#   genea --config config/ollama-local.toml ai probe
+# Les chemins `../data` supposent que le fichier reste dans `config/`. Si vous
+# le copiez ailleurs, adaptez les chemins de stockage.
+
+[storage]
+database = "../data/genea.db"
+media = "../data/media"
+
+[web]
+address = "127.0.0.1:7777"
+
+[ai]
+provider = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "gemma4:e4b"
+
+# Ollama local n'exige pas de clé. Si votre serveur est sur une autre machine
+# du réseau, utilisez son adresse et passez explicitement allow_remote_data à
+# true après avoir lu docs/security.md : en HTTP simple, les échanges sont en
+# clair sur le réseau local.
+allow_remote_data = false
+
+timeout_secs = 120
+max_context_tokens = 8192
+max_output_tokens = 1024
+temperature = 0.2
+tool_calling = true
+structured_output = false
+vision = false
+streaming = true
+
+[extensions]
+paths = []
