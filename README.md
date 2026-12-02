@@ -450,6 +450,21 @@ OS hôte. Deux images sont fournies dans `docker/` :
   artefacts sont nommés `genea-<os>-<arch>[.exe]` et déposés dans `dist/`.
   macOS peut être compilé en mode expérimental, mais les artefacts ne sont pas signés ni notarisés tant qu'aucun certificat Apple Developer ID n'est configuré.
 
+## Préparer une release
+
+Dans GitHub Actions, lancez le workflow **Release** avec **Run workflow**
+sur la branche du commit candidat. Ce lancement exécute la CI et produit des archives
+téléchargeables avec leurs sommes SHA-256, sans publication GitHub Releases.
+Chaque archive inclut le binaire, la documentation, les profils d’exemple et
+le SBOM. Le workflow extrait chaque archive et lance la démo avant de la livrer.
+
+Pour publier après validation, le tag doit correspondre exactement à la
+version du workspace dans `Cargo.toml`, par exemple `v0.1.0-beta.1` pour
+`0.1.0-beta.1`. Mettez auparavant à jour `Cargo.lock` et le changelog.
+Les versions avec un suffixe de préversion sont marquées comme telles sur
+GitHub. Les crates du workspace sont distribuées via ces binaires et ne sont
+pas prévues pour une publication sur crates.io.
+
 ## Décisions de diffusion
 
 Les choix actuels de distribution et de sécurité sont consignés dans

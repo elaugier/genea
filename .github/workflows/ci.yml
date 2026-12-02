@@ -4,12 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -26,7 +27,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       # `rusqlite` compile SQLite en natif ; `reqwest/native-tls` utilise
       # OpenSSL sur Linux. Windows utilise SChannel et ne demande rien.
@@ -63,7 +64,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -75,8 +76,8 @@ jobs:
 
       - name: Install audit tools
         run: |
-          cargo install --locked cargo-audit
-          cargo install --locked cargo-deny
+          cargo install --locked cargo-audit --version 0.22.2
+          cargo install --locked cargo-deny --version 0.22.2
 
       - name: Audit known vulnerabilities
         run: cargo audit

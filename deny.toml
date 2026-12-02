@@ -9,6 +9,9 @@ no-default-features = false
 
 [advisories]
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Chrono est non maintenu. La migration doit préserver les dates des bases SQLite et exports JSON existants.", expiry = "2027-03-01" },
+]
 
 [licenses]
 confidence-threshold = 0.8
@@ -29,6 +32,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

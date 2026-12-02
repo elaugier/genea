@@ -7,64 +7,46 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   verify:
-    name: Verify release source
+    name: Prepare release metadata
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            pkg-config \
-            libssl-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.96.0
-          components: rustfmt, clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
 
       - name: Check release tag and workspace version
+        id: version
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            tag="${GITHUB_REF_NAME#v}"
-            version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-            test -n "$version" || { echo 'workspace version missing' >&2; exit 1; }
-            test "$tag" = "$version" || {
-              echo "tag v$tag does not match workspace version $version" >&2
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+            test "$GITHUB_REF_NAME" = "v$version" || {
+              echo "tag $GITHUB_REF_NAME does not match workspace version $version" >&2
               exit 1
             }
+            case "${version%%+*}" in
+              *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+              *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+            esac
           fi
-
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Run tests
-        run: cargo test --workspace --all-targets --locked
 
       - name: Generate deterministic SBOM
         run: python3 scripts/generate-sbom.py . sbom.json
 
       - name: Upload SBOM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: sbom
           path: sbom.json
@@ -72,7 +54,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.artifact }}
-    needs: verify
+    needs: [ci, verify]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -86,22 +68,22 @@ jobs:
             archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: genea-windows-x86_64.exe
+            artifact: genea-windows-x86_64
             binary: genea.exe
             archive: zip
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact: genea-macos-x86_64
             binary: genea
             archive: tar.gz
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: genea-macos-aarch64
             binary: genea
             archive: tar.gz
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -122,7 +104,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Download SBOM
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           name: sbom
           path: sbom
@@ -138,6 +120,7 @@ jobs:
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$stage/${{ matrix.binary }}"
           cp README.md LICENSE CHANGELOG.md SECURITY.md "$stage/"
+          cp -R docs config "$stage/"
           cp sbom/sbom.json "$stage/sbom.json"
           case "${{ matrix.archive }}" in
             tar.gz)
@@ -148,36 +131,60 @@ jobs:
               ;;
           esac
 
-      - name: Generate checksum
+      - name: Verify archive and run packaged binary
         shell: bash
         run: |
           set -euo pipefail
-          archive="$(ls ${{ matrix.artifact }}.* | head -n 1)"
-          sha256sum "$archive" > "$archive.sha256"
+          archive="${{ matrix.artifact }}.${{ matrix.archive }}"
+          checksum=(sha256sum)
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            checksum=(shasum -a 256)
+          fi
+          "${checksum[@]}" "$archive" > "$archive.sha256"
+          "${checksum[@]}" --check "$archive.sha256"
+          smoke="smoke-${{ matrix.artifact }}"
+          mkdir "$smoke"
+          case "${{ matrix.archive }}" in
+            tar.gz) tar -C "$smoke" -xzf "$archive" ;;
+            zip) 7z x -o"$smoke" "$archive" >/dev/null ;;
+          esac
+          cd "$smoke"
+          test -f sbom.json
+          test -f docs/providers.md
+          test -f config/ollama-local.toml
+          test -f config/mistral-cloud.toml
+          ./${{ matrix.binary }} --version
+          ./${{ matrix.binary }} init --demo
+          ./${{ matrix.binary }} doctor
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: |
-            ${{ matrix.artifact }}.*
+            ${{ matrix.artifact }}.${{ matrix.archive }}
+            ${{ matrix.artifact }}.${{ matrix.archive }}.sha256
           if-no-files-found: error
 
   publish:
     name: Publish GitHub release
-    needs: build
+    needs: [verify, build]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      contents: write
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           pattern: genea-*
           merge-multiple: true
           path: artifacts
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3.0.5
         with:
           files: artifacts/*
+          fail_on_unmatched_files: true
           generate_release_notes: true
+          prerelease: ${{ needs.verify.outputs.prerelease }}
