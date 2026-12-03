@@ -2872,15 +2872,35 @@ impl Application {
     /// file portable to another machine. The default version-1 export remains
     /// metadata-only and can only restore media already present locally.
     pub async fn export_with_media(&self, include_media_bytes: bool) -> AppResult<ExportBundle> {
+        self.collect_export(include_media_bytes, usize::MAX).await
+    }
+
+    async fn collect_export(
+        &self,
+        include_media_bytes: bool,
+        media_budget: usize,
+    ) -> AppResult<ExportBundle> {
         // Export from an unfiltered snapshot, not from active workspace lists.
         // Otherwise archiving a person would silently omit the archived row and
         // its dependent events/relationships from a so-called portable backup.
         let snapshot = self.repository.snapshot().await?;
         let mut media = Vec::new();
+        let mut encoded_size = 0usize;
         for medium in snapshot.media {
             let targets = self.repository.targets_for_media(&medium.id).await?;
             let data_base64 = if include_media_bytes {
+                let expected = usize::try_from(medium.byte_size).unwrap_or(usize::MAX);
+                if encoded_size.saturating_add(expected.div_ceil(3).saturating_mul(4))
+                    > media_budget
+                {
+                    return Err(portable_export_too_large());
+                }
                 let bytes = self.media.get(&medium.storage_key).await?;
+                encoded_size =
+                    encoded_size.saturating_add(bytes.len().div_ceil(3).saturating_mul(4));
+                if encoded_size > media_budget {
+                    return Err(portable_export_too_large());
+                }
                 Some(base64::engine::general_purpose::STANDARD.encode(bytes))
             } else {
                 None
@@ -2913,6 +2933,16 @@ impl Application {
         Ok(serde_json::to_string_pretty(
             &self.export_with_media(include_media_bytes).await?,
         )?)
+    }
+
+    /// Generates a portable export that can be read back under the same limit.
+    pub async fn export_portable_limited(&self, max_bytes: usize) -> AppResult<String> {
+        let bundle = self.collect_export(true, max_bytes).await?;
+        let text = serde_json::to_string(&bundle)?;
+        if text.len() > max_bytes {
+            return Err(portable_export_too_large());
+        }
+        Ok(text)
     }
 
     /// GEDCOM 5.5.1 rendering of the active workspace. Archived rows and
@@ -3052,4 +3082,10 @@ pub struct ExportBundle {
     pub sources: Vec<Source>,
     pub assertions: Vec<Assertion>,
     pub media: Vec<ExportMedia>,
+}
+
+fn portable_export_too_large() -> ApplicationError {
+    ApplicationError::InvalidInput(
+        "la sauvegarde dépasse la limite de l’interface web ; utilisez l’export JSON de la CLI avec --include-media".to_owned(),
+    )
 }

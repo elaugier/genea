@@ -188,6 +188,7 @@ button, input {
 }
 
 .nav-item:hover { background: var(--surface-alt); }
+.nav-item[hidden] { display: none; }
 .nav-item.is-active {
   background: var(--accent-soft);
   color: var(--accent);
@@ -202,14 +203,6 @@ button, input {
   color: var(--surface);
   font-size: 0.75rem;
   text-align: center;
-}
-
-.sidebar-note {
-  margin-top: 0.75rem;
-  padding-top: 0.75rem;
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 0.8rem;
 }
 
 .content {
@@ -232,6 +225,49 @@ button, input {
   align-items: baseline;
   justify-content: space-between;
   margin-bottom: 0.9rem;
+}
+
+.workspace-banner:not([hidden]),
+.workspace-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.workspace-banner {
+  justify-content: space-between;
+  margin-bottom: 1rem;
+}
+
+.workspace-files {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  align-items: start;
+  gap: 1rem;
+}
+
+.workspace-files .card > .btn,
+.workspace-file-form {
+  margin-top: 0.65rem;
+}
+
+.workspace-file-form {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.workspace-file-form input {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.workspace-files [role="status"] {
+  overflow-wrap: anywhere;
+}
+
+.workspace-files summary {
+  cursor: pointer;
 }
 
 .muted { color: var(--muted); font-size: 0.9rem; }
@@ -502,7 +538,6 @@ pre {
 @media (max-width: 60rem) {
   .shell { grid-template-columns: 1fr; }
   .sidebar { position: static; flex-direction: row; flex-wrap: wrap; }
-  .sidebar-note { display: none; }
   .split { grid-template-columns: 1fr; }
   .detail-pane { padding-left: 0; border-left: 0; }
 }

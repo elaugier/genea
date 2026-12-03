@@ -127,6 +127,7 @@ jobs:
               tar -C "$stage" -czf "${{ matrix.artifact }}.tar.gz" .
               ;;
             zip)
+              cp 'scripts/Ouvrir Genea.cmd' "$stage/"
               (cd "$stage" && 7z a -tzip -mx=9 "../${{ matrix.artifact }}.zip" . >/dev/null)
               ;;
           esac
@@ -153,6 +154,9 @@ jobs:
           test -f docs/providers.md
           test -f config/ollama-local.toml
           test -f config/mistral-cloud.toml
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            test -f "Ouvrir Genea.cmd"
+          fi
           ./${{ matrix.binary }} --version
           ./${{ matrix.binary }} init --demo
           ./${{ matrix.binary }} doctor

@@ -89,6 +89,18 @@ GPU/NPU dépend de ce serveur et de son backend.
 
 ## Démarrage rapide
 
+Sous Windows, décompressez l’archive et double-cliquez sur **Ouvrir Genea.cmd**.
+Le navigateur ouvre Genea sur la boucle locale. Gardez la fenêtre du lanceur
+ouverte pendant votre session. Les données restent dans `%LOCALAPPDATA%\Genea`
+entre les lancements et les mises à jour de l’archive.
+
+Au premier lancement, créez un arbre, importez un GEDCOM ou ouvrez la démo.
+Les modifications de la démo restent dans un espace temporaire séparé.
+Depuis le terminal, `genea launch` ouvre la même interface. Pour ouvrir un projet
+créé précédemment avec `init`, utilisez `genea --config chemin/vers/genea.toml launch`.
+
+### Développement depuis les sources
+
 Prérequis : Rust 1.88 ou plus récent et un compilateur C pour `rusqlite`
 (`bundled`). Le reste ne demande ni GPU, ni service externe, ni modèle.
 
@@ -197,10 +209,21 @@ L'interface web reprend les lectures de la TUI et ajoute :
   affiche la réponse en streaming (server-sent events) ;
 - une liste des propositions avec acceptation ou rejet explicite.
 
-Les écritures du navigateur et de l'assistant restent des propositions. Le
-serveur exige le jeton local `X-Genea-Write`, servi uniquement sur la boucle
-locale, pour toute route mutante (proposition, décision, chat). Voir
+Les modifications de fiches passent par des propositions. Le serveur exige le
+jeton local `X-Genea-Write`, servi uniquement sur la boucle locale, pour les
+décisions, le chat et les opérations sur les fichiers. Voir
 [`docs/security.md`](docs/security.md) et l'[ADR 0008](docs/adr/0008-web-streaming-chat.md).
+
+Dans **Import et sauvegarde**, le bouton d’analyse d’un GEDCOM 5.x en UTF-8
+présente le contenu reconnu et les avertissements. Le bouton de confirmation
+lance l’import. Le même écran propose un export GEDCOM 5.5.1 de l’arbre actif
+et le téléchargement d’une sauvegarde JSON portable avec les pièces jointes
+et la corbeille. Pour récupérer entièrement un arbre, restaurez cette sauvegarde
+dans un arbre vide, par exemple sur une installation neuve. La restauration
+ajoute les entités sans écraser celles déjà présentes. L’historique des
+conversations, les propositions et l’audit restent dans la base SQLite locale.
+L’interface accepte jusqu’à 64 Mio en GEDCOM et 128 Mio en JSON portable.
+Les gros exports JSON avec médias restent possibles avec la CLI.
 
 ## Configuration
 
@@ -504,8 +527,8 @@ purge ne modifie ni les sauvegardes ni les exports déjà créés.
 
 - L'interface web peut créer des propositions de création, correction,
   archivage, restauration ou purge et décider des propositions en attente
-  (ADR 0007), jamais appliquer une mutation directement : toute écriture reste
-  soumise à confirmation humaine. Le téléversement web d'images/PDF écrit d'abord les
+  (ADR 0007). Les imports de fichiers demandent leur propre confirmation.
+  Le téléversement web d'images/PDF écrit d'abord les
   octets dans le magasin adressé par contenu, crée une proposition, puis
   n'enregistre les métadonnées et le lien qu'après acceptation ; les blobs
   rejetés ne sont pas encore nettoyés automatiquement.

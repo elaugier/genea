@@ -1,9 +1,8 @@
 "use strict";
 
 // Web client of the embedded local server. Reads render application state;
-// writes can only create proposals and decide pending ones, which a human
-// confirms. Mutating requests carry the per-process token served by
-// /api/write-token, and nothing is ever applied without confirmation.
+// edits use proposals and file imports use an explicit confirmation.
+// Mutating requests carry the per-process token served by /api/write-token.
 // Change notifications arrive over the same-origin WebSocket.
 
 const state = {
@@ -146,6 +145,7 @@ const viewSections = {
   proposals: "view-proposals",
   trash: "view-trash",
   audit: "view-audit",
+  files: "view-files",
 };
 
 function switchView(view) {
@@ -172,6 +172,169 @@ function switchView(view) {
 for (const button of document.querySelectorAll(".nav-item")) {
   button.addEventListener("click", () => switchView(button.dataset.view));
 }
+
+// ------------------------------------------------------------ workspace files
+
+const fileLimits = {};
+
+async function loadWorkspace() {
+  try {
+    const data = await api("/api/workspace");
+    fileLimits.gedcom = data.gedcom_limit;
+    fileLimits.backup = data.backup_limit;
+    $('.nav-item[data-view="chat"]').hidden = !data.assistant;
+    if (data.workspace.kind === "home") {
+      $("#demo-open").href = `http://${data.workspace.demo}/`;
+      $("#demo-open").hidden = false;
+    }
+    if (data.workspace.kind === "demo") {
+      $("#demo-return").href = `http://${data.workspace.home}/`;
+      $("#demo-banner").hidden = false;
+      $("#first-run").hidden = true;
+    }
+  } catch (error) {
+    notify(`Impossible de charger les options de l’arbre. ${error.message}`, "error");
+  }
+}
+
+async function fileRequest(path, file) {
+  if (!state.writeToken) await acquireWriteToken();
+  const headers = { "X-Genea-Write": state.writeToken || "" };
+  if (file) headers["Content-Type"] = "application/octet-stream";
+  const response = await fetch(`/api/files/${path}`, { method: "POST", headers, body: file });
+  if (!response.ok) await readJson(response);
+  return response;
+}
+
+function renderWarnings(report, warnings, total = warnings.length) {
+  if (!total) return;
+  const details = node("details", { open: true },
+    node("summary", {}, `Avertissements (${total})`),
+    node("ul", {}, warnings.map((warning) => node("li", {}, warning)))
+  );
+  if (total > warnings.length) {
+    details.append(node("p", { class: "muted" }, `${warnings.length} avertissements affichés.`));
+  }
+  report.append(details);
+}
+
+function renderFileReport(report, data, heading) {
+  const labels = {
+    people: "personnes", events: "événements", relationships: "relations",
+    sources: "sources", assertions: "assertions", media: "pièces jointes",
+  };
+  const counts = Object.entries(labels)
+    .filter(([key]) => Object.hasOwn(data.counts, key))
+    .map(([key, label]) => `${data.counts[key]} ${label}`).join(" · ");
+  report.replaceChildren(node("p", {}, node("strong", {}, heading)), node("p", {}, counts));
+  const warnings = data.warnings || [];
+  renderWarnings(report, warnings, data.counts.warnings || warnings.length);
+}
+
+function wireFileForm(form) {
+  const kind = form.dataset.fileKind;
+  const input = form.querySelector('input[type="file"]');
+  const preview = form.querySelector('button[type="submit"]');
+  const apply = form.querySelector("[data-apply]");
+  const report = form.querySelector("[data-report]");
+  let analyzedFile = null;
+  let busy = false;
+
+  input.addEventListener("change", () => {
+    analyzedFile = null;
+    apply.hidden = true;
+    report.replaceChildren();
+  });
+
+  async function submit(operation) {
+    if (busy) return;
+    const applying = operation === "apply";
+    const file = applying ? analyzedFile : input.files[0];
+    if (!file) return;
+    if (file.size > fileLimits[kind]) {
+      report.textContent = `Le fichier dépasse la limite de ${fileLimits[kind] / 1048576} Mio.`;
+      return;
+    }
+    busy = true;
+    input.disabled = preview.disabled = apply.disabled = true;
+    apply.hidden = true;
+    report.textContent = applying ? "Enregistrement…" : "Analyse du fichier…";
+    try {
+      const response = await fileRequest(`${kind}/${operation}`, file);
+      const data = await response.json();
+      if (applying) {
+        analyzedFile = null;
+        input.value = "";
+        renderFileReport(report, data, kind === "backup" ? "Restauration terminée" : "Import terminé");
+        report.append(node("button", {
+          class: "btn", type: "button", onClick: () => switchView("people"),
+        }, "Voir les personnes"));
+        loadStats();
+      } else {
+        analyzedFile = file;
+        renderFileReport(report, data, "Aperçu du fichier");
+        apply.hidden = false;
+      }
+    } catch (error) {
+      analyzedFile = null;
+      report.textContent = error.message;
+    } finally {
+      busy = false;
+      input.disabled = preview.disabled = apply.disabled = false;
+    }
+  }
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submit("preview");
+  });
+  apply.addEventListener("click", () => submit("apply"));
+}
+
+function downloadFile(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const link = node("a", { href: url, download: name });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function wireDownload(button, path, save) {
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await save(await fileRequest(path));
+    } catch (error) {
+      notify(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+for (const form of document.querySelectorAll(".workspace-file-form")) wireFileForm(form);
+wireDownload($("#backup-download"), "backup", async (response) => {
+  const date = new Date().toISOString().slice(0, 10);
+  downloadFile(await response.blob(), `genea-sauvegarde-${date}.json`);
+});
+wireDownload($("#gedcom-export"), "export-gedcom", async (response) => {
+  const data = await response.json();
+  const report = $("#gedcom-export-report");
+  report.replaceChildren();
+  renderWarnings(report, data.warnings);
+  downloadFile(new Blob([data.text], { type: "text/plain;charset=utf-8" }), "genea.ged");
+});
+$("#first-create").addEventListener("click", () => {
+  switchView("proposals");
+  $("#proposal-kind").value = "person";
+  updateProposalGroup();
+  $("#proposal-name").focus();
+});
+$("#first-import").addEventListener("click", () => {
+  switchView("files");
+  $("#gedcom-file").focus();
+});
 
 // -------------------------------------------------------------------- people
 
@@ -1838,6 +2001,7 @@ async function loadAudit() {
 async function loadStats() {
   try {
     const stats = await api("/api/stats");
+    $("#first-run").hidden = stats.people !== 0 || !$("#demo-banner").hidden;
     $("#stats").textContent =
       `${stats.people} personnes · ${stats.events} événements · ` +
       `${stats.relationships} relations · ${stats.sources} sources · schéma v${stats.schema_version}`;
@@ -1923,6 +2087,7 @@ updateCustomKinds();
 updateProposalGroup();
 
 loadStats();
+loadWorkspace();
 refreshPendingCount();
 loadPeople("");
 connectEvents();

@@ -23,8 +23,7 @@ struct Harness {
     _directory: TempDir,
 }
 
-async fn harness() -> Harness {
-    let directory = tempfile::tempdir().expect("temp directory");
+async fn empty_application(directory: &TempDir) -> Arc<Application> {
     let store = Arc::new(SqliteStore::open_in_memory().expect("in-memory sqlite"));
     let media = Arc::new(
         LocalMediaStore::open(directory.path().join("media"))
@@ -39,6 +38,12 @@ async fn harness() -> Harness {
         store,
     ));
     application.migrate().await.expect("migrations");
+    application
+}
+
+async fn harness() -> Harness {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let application = empty_application(&directory).await;
     let demo = seed_demo(&application).await.expect("demo seed");
     Harness {
         application,
@@ -281,6 +286,71 @@ fn person_mutation(name: &str) -> serde_json::Value {
             }
         }
     })
+}
+
+#[tokio::test]
+async fn web_files_require_a_token_and_restore_media_in_a_new_tree() {
+    fn file_request(path: &str, token: &str, content: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:7777")
+            .header("x-genea-write", token)
+            .body(Body::from(content.to_owned()))
+            .expect("file request")
+    }
+
+    let source = harness().await;
+    let source_router = router(source.application.clone());
+    let token = write_token(&source_router).await;
+    let gedcom = "\u{feff}0 HEAD\n0 @I41@ INDI\n1 NAME Zoé /Exemple/\n0 @M1@ OBJE\n0 TRLR\n";
+    let preview = "/api/files/gedcom/preview";
+    let apply = "/api/files/gedcom/apply";
+    let (status, _) = oneshot_json(&source_router, file_request(apply, "", gedcom)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, report) =
+        oneshot_json(&source_router, file_request(preview, &token, gedcom)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["counts"]["people"], 1);
+    assert_eq!(report["warnings"][0], "enregistrement « OBJE » ignoré");
+    assert_eq!(source.application.stats().await.expect("stats").people, 9);
+    let (status, _) = oneshot_json(&source_router, file_request(apply, &token, gedcom)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(source.application.stats().await.expect("stats").people, 10);
+
+    let (status, _, backup) = oneshot_text(
+        &source_router,
+        file_request("/api/files/backup", &token, ""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let directory = tempfile::tempdir().expect("destination directory");
+    let restored = empty_application(&directory).await;
+    let destination_router = router(restored.clone());
+    let token = write_token(&destination_router).await;
+    let preview = "/api/files/backup/preview";
+    let request = file_request(preview, &token, &backup);
+    let (status, report) = oneshot_json(&destination_router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["counts"]["media"], 1);
+    assert_eq!(restored.stats().await.expect("stats").people, 0);
+    let (status, _) = oneshot_json(
+        &destination_router,
+        file_request("/api/files/backup/apply", &token, &backup),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored.stats().await.expect("stats").people, 10);
+    let (status, media_type, _) = oneshot_text(
+        &destination_router,
+        get(&format!("/api/media/{}", source.media_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(media_type, "text/plain");
+    let (status, _) =
+        oneshot_json(&destination_router, file_request(preview, &token, &backup)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]

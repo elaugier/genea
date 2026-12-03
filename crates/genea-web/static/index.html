@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>genea — visualisation locale</title>
+  <title>Genea — généalogie locale</title>
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -32,14 +32,26 @@
       <button class="nav-item" data-view="proposals" type="button">Propositions <span id="proposal-count" class="badge" hidden></span></button>
       <button class="nav-item" data-view="trash" type="button">Corbeille</button>
       <button class="nav-item" data-view="audit" type="button">Journal d’audit</button>
-      <div class="sidebar-note">
-        <p>Les écritures passent <strong>toujours</strong> par une proposition.</p>
-        <p>Proposez ici ou dans le terminal, confirmez d'un clic.</p>
-      </div>
+      <button class="nav-item" data-view="files" type="button">Import et sauvegarde</button>
     </nav>
 
     <main id="main" class="content" tabindex="-1">
+      <div id="demo-banner" class="workspace-banner card" hidden>
+        <p><strong>Arbre de démonstration</strong> · Les changements sont temporaires.</p>
+        <a id="demo-return" class="btn">Revenir à mon arbre</a>
+      </div>
       <section id="view-people" class="view" aria-labelledby="people-title">
+        <article id="first-run" class="card workspace-banner" hidden aria-labelledby="first-run-title">
+          <div>
+            <h2 id="first-run-title">Commencer votre généalogie</h2>
+            <p>Ajoutez une première personne ou ouvrez un arbre que vous avez déjà.</p>
+          </div>
+          <div class="workspace-actions">
+            <button id="first-create" class="btn btn-accept" type="button">Créer un arbre</button>
+            <button id="first-import" class="btn" type="button">Importer un GEDCOM</button>
+            <a id="demo-open" class="btn" hidden>Essayer la démo</a>
+          </div>
+        </article>
         <div class="view-head">
           <h2 id="people-title">Personnes</h2>
           <div class="search">
@@ -54,6 +66,49 @@
           </div>
           <article id="person-detail" class="detail-pane">
             <p class="empty">Sélectionnez une personne pour afficher sa fiche.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="view-files" class="view" aria-labelledby="files-title" hidden>
+        <div class="view-head"><h2 id="files-title">Import et sauvegarde</h2></div>
+        <div class="workspace-files">
+          <article class="card">
+            <h3>Importer un GEDCOM</h3>
+            <p>Choisissez un GEDCOM 5.x en UTF-8. Genea affiche les données reconnues et les avertissements avant l’import.</p>
+            <form class="workspace-file-form" data-file-kind="gedcom">
+              <label for="gedcom-file">Fichier GEDCOM</label>
+              <input id="gedcom-file" type="file" accept=".ged,.gedcom" required>
+              <div class="workspace-actions">
+                <button class="btn" type="submit">Analyser le GEDCOM</button>
+                <button class="btn btn-accept" type="button" data-apply hidden>Confirmer l’import</button>
+              </div>
+              <div data-report role="status" aria-live="polite"></div>
+            </form>
+          </article>
+          <article class="card">
+            <h3>Exporter un GEDCOM</h3>
+            <p>Pour ouvrir l’arbre actif dans un autre logiciel de généalogie. Les pièces jointes et la corbeille restent dans la sauvegarde Genea.</p>
+            <button id="gedcom-export" class="btn" type="button">Télécharger le GEDCOM</button>
+            <div id="gedcom-export-report" role="status" aria-live="polite"></div>
+          </article>
+          <article class="card">
+            <h3>Sauvegarder mon arbre</h3>
+            <p>Le fichier JSON contient votre arbre, ses pièces jointes et sa corbeille. Conservez-le dans un endroit privé. L’historique des conversations, les propositions et le journal d’audit sont conservés dans la base locale.</p>
+            <button id="backup-download" class="btn btn-accept" type="button">Télécharger la sauvegarde</button>
+          </article>
+          <article class="card">
+            <h3>Restaurer une sauvegarde</h3>
+            <p>Ouvrez une sauvegarde Genea dans un arbre vide pour tout récupérer. Les fiches existantes sont protégées contre l’écrasement.</p>
+            <form class="workspace-file-form" data-file-kind="backup">
+              <label for="backup-file">Sauvegarde Genea</label>
+              <input id="backup-file" type="file" accept=".json,application/json" required>
+              <div class="workspace-actions">
+                <button class="btn" type="submit">Vérifier la sauvegarde</button>
+                <button class="btn btn-accept" type="button" data-apply hidden>Confirmer la restauration</button>
+              </div>
+              <div data-report role="status" aria-live="polite"></div>
+            </form>
           </article>
         </div>
       </section>

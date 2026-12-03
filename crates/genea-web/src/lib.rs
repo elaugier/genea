@@ -3,13 +3,17 @@
 //! The web interface renders the same application state as the TUI and
 //! receives change notifications over a WebSocket. Chat turns stream over
 //! server-sent events; the model may only create proposals. Mutations are
-//! never applied from a browser: the web can only *create* proposals and
-//! *decide* them, mirroring the confirmation circuit of the terminal. Every
+//! confirmed by a person. Explicit file imports have their own preview and
+//! confirmation in the workspace view. Every
 //! writing request requires the per-process token served by `/api/write-token`;
 //! every request (read or write) is checked for a loopback `Host` and, when
 //! present, a loopback `Origin`. See ADR 0007 and ADR 0008.
 
 #![forbid(unsafe_code)]
+
+mod workspace;
+
+pub use workspace::Workspace;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -72,6 +76,8 @@ type SharedApp = Arc<Application>;
 /// Processor-wide state shared by all handlers.
 struct WebState {
     application: SharedApp,
+    workspace: Workspace,
+    file_operation: Mutex<()>,
     /// Present when the embedder wired a model provider. The chat route then
     /// streams one conversation turn and records proposals, never mutations.
     orchestrator: Option<Arc<Orchestrator>>,
@@ -89,28 +95,31 @@ struct RateWindow {
     count: u32,
 }
 
-fn web_state(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>) -> Arc<WebState> {
-    Arc::new(WebState {
-        application,
-        orchestrator,
-        write_token: Uuid::new_v4().simple().to_string(),
-        rate_limits: Mutex::new(HashMap::new()),
-    })
-}
-
 /// Builds the HTTP router without a model provider. The assistant route
 /// answers `503`; every other route is available.
 pub fn router(application: SharedApp) -> Router {
-    build_router(application, None)
+    workspace_router(application, None, Workspace::Standard)
 }
 
 /// Builds the HTTP router with streaming chat backed by `orchestrator`.
 pub fn router_with_chat(application: SharedApp, orchestrator: Arc<Orchestrator>) -> Router {
-    build_router(application, Some(orchestrator))
+    workspace_router(application, Some(orchestrator), Workspace::Standard)
 }
 
-fn build_router(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>) -> Router {
-    let state = web_state(application, orchestrator);
+/// Builds the interface for a launcher workspace or its isolated demo.
+pub fn workspace_router(
+    application: SharedApp,
+    orchestrator: Option<Arc<Orchestrator>>,
+    workspace: Workspace,
+) -> Router {
+    let state = Arc::new(WebState {
+        application,
+        orchestrator,
+        workspace,
+        file_operation: Mutex::new(()),
+        write_token: Uuid::new_v4().simple().to_string(),
+        rate_limits: Mutex::new(HashMap::new()),
+    });
     // Writing routes refuse requests without the per-process token before any
     // body is read, so no attacker-controlled payload is even parsed.
     let writes = Router::new()
@@ -123,6 +132,7 @@ fn build_router(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>)
         )
         .route("/api/chat", post(chat))
         .layer(DefaultBodyLimit::max(MAX_WRITE_BODY_BYTES))
+        .merge(workspace::file_routes())
         .layer(middleware::from_fn_with_state(state.clone(), write_guard));
     Router::new()
         .route("/", get(index))
@@ -144,6 +154,7 @@ fn build_router(application: SharedApp, orchestrator: Option<Arc<Orchestrator>>)
         .route("/api/audit", get(audit))
         .route("/api/media/{id}", get(media))
         .route("/api/events", get(events))
+        .route("/api/workspace", get(workspace::workspace_info))
         .merge(writes)
         .layer(middleware::from_fn(local_guard))
         .with_state(state)
@@ -171,8 +182,15 @@ async fn serve_router(router: Router, address: SocketAddr) -> Result<(), WebErro
     if !address.ip().is_loopback() {
         return Err(WebError::NonLoopback(address));
     }
-    let listener = TcpListener::bind(address).await?;
+    serve_listener(router, TcpListener::bind(address).await?).await
+}
+
+/// Serves a previously bound local listener so the launcher can open its URL.
+pub async fn serve_listener(router: Router, listener: TcpListener) -> Result<(), WebError> {
     let local = listener.local_addr()?;
+    if !local.ip().is_loopback() {
+        return Err(WebError::NonLoopback(local));
+    }
     info!(address = %local, "embedded web server listening on loopback");
     axum::serve(listener, router).await?;
     Ok(())

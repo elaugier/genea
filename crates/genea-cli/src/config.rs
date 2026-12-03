@@ -5,6 +5,7 @@
 //! in the file: remote providers read their key from the named environment
 //! variable.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -99,6 +100,27 @@ pub struct ExtensionsConfig {
 }
 
 impl Config {
+    /// Writes the default configuration once, leaving an existing file intact.
+    pub fn ensure_file(path: &Path) -> Result<bool> {
+        if path.exists() {
+            return Ok(false);
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(Self::default().to_toml()?.as_bytes())?;
+        match temporary.persist_noclobber(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => {
+                Err(error.error).with_context(|| format!("écriture de {}", path.display()))
+            }
+        }
+    }
+
     /// Loads a configuration file. Relative paths are resolved against its
     /// parent directory.
     pub fn load(path: &Path) -> Result<Self> {

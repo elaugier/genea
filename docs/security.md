@@ -99,17 +99,16 @@ intégrée dans une iframe et ne met pas en cache les réponses sensibles.
 
 ### Écritures médiées par propositions
 
-Les routes de lecture ne modifient rien. Depuis l'[ADR 0007](adr/0007-web-proposals-write-token.md),
-trois routes mutantes existent :
+Les routes de lecture ne modifient rien. L'[ADR 0007](adr/0007-web-proposals-write-token.md)
+décrit le circuit des propositions :
 
 ```text
 POST /api/proposals
 POST /api/proposals/{id}/accept
 POST /api/proposals/{id}/reject
-POST /api/chat
 ```
 
-Aucune n'applique une entité directement. La création enregistre une
+La création enregistre une
 proposition avec l'acteur `web:browser` ; l'acceptation déclenche le même
 circuit applicatif que la TUI (`Application::accept_proposal`), avec
 confirmation humaine explicite, acteur `user` et audit complet. Le rejet ne
@@ -120,6 +119,14 @@ et renvoie des server-sent events (`delta`, puis `done` ou `error`). Il écrit
 l'historique de conversation et peut créer des propositions avec l'acteur
 `ai:<provider>` ; il ne peut pas créer de personne, relation, événement ou
 source directement. Le mode `router` sans orchestrateur répond `503`.
+
+Les imports de fichiers demandés par l’utilisateur ont deux étapes.
+`POST /api/files/{gedcom|backup}/preview` analyse un fichier sans écrire.
+Après confirmation dans l’interface, `POST /api/files/{gedcom|backup}/apply`
+valide le fichier puis importe les entités via les services applicatifs.
+Le serveur limite les corps à 64 Mio en GEDCOM et à 128 Mio en JSON, traite
+une opération de fichier à la fois et exige le même jeton pour l’analyse,
+l’import et les téléchargements de fichiers généalogiques.
 
 Toute requête mutante exige l'en-tête `X-Genea-Write` portant un jeton
 aléatoire généré par instance de serveur et servi par `GET /api/write-token`

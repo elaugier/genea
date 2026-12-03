@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod launch;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Ouvre Genea dans le navigateur, avec un arbre de démonstration isolé.
+    Launch {
+        /// Affiche l'adresse sans ouvrir le navigateur.
+        #[arg(long)]
+        no_browser: bool,
+    },
     /// Crée la configuration, la base et le répertoire de médias.
     Init {
         /// Ajoute le jeu de données fictif de démonstration.
@@ -346,6 +353,7 @@ async fn main() -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     let json_output = cli.json;
     match cli.command {
+        Command::Launch { no_browser } => launch::run(cli.config.as_deref(), no_browser).await,
         Command::Init { demo } => cmd_init(cli.config.as_deref(), demo, json_output).await,
         Command::Doctor => {
             let config = Config::load_optional(cli.config.as_deref())?;
@@ -452,11 +460,15 @@ async fn run(cli: Cli) -> Result<()> {
 
 impl Runtime {
     async fn build(config: &Config) -> Result<Self> {
-        let store = Arc::new(
-            SqliteStore::open(&config.storage.database).context("ouverture de la base SQLite")?,
-        );
+        let store =
+            SqliteStore::open(&config.storage.database).context("ouverture de la base SQLite")?;
+        Self::with_store(store, &config.storage.media, &config.ai).await
+    }
+
+    async fn with_store(store: SqliteStore, media_directory: &Path, ai: &AiConfig) -> Result<Self> {
+        let store = Arc::new(store);
         let media = Arc::new(
-            LocalMediaStore::open(&config.storage.media)
+            LocalMediaStore::open(media_directory)
                 .await
                 .context("ouverture du magasin de médias")?,
         );
@@ -471,7 +483,7 @@ impl Runtime {
             .migrate()
             .await
             .context("migration de la base")?;
-        let provider = build_provider(&config.ai)?;
+        let provider = build_provider(ai)?;
         let orchestrator = Arc::new(Orchestrator::new(Arc::clone(&application), provider));
         Ok(Self {
             application,
@@ -515,19 +527,11 @@ fn build_provider(config: &AiConfig) -> Result<Arc<dyn ModelProvider>> {
 
 async fn cmd_init(explicit: Option<&Path>, demo: bool, json_output: bool) -> Result<()> {
     let path = explicit.map_or_else(|| PathBuf::from("genea.toml"), Path::to_path_buf);
-    let mut created = false;
-    if path.exists() {
-        println!("Configuration existante conservée : {}", path.display());
-    } else {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let text = Config::default().to_toml()?;
-        std::fs::write(&path, text).with_context(|| format!("écriture de {}", path.display()))?;
-        created = true;
+    let created = Config::ensure_file(&path)?;
+    if created {
         println!("Configuration créée : {}", path.display());
+    } else {
+        println!("Configuration existante conservée : {}", path.display());
     }
     let config = Config::load(&path)?;
     let runtime = Runtime::build(&config).await?;
