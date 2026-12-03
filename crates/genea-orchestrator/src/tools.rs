@@ -72,6 +72,46 @@ pub struct ToolTrace {
     pub arguments: Value,
     pub summary: String,
     pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<ToolView>,
+}
+
+/// A view backed by a successful genealogy lookup.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolView {
+    Search { query: String },
+    Person { person_id: PersonId },
+    Tree { person_id: PersonId, depth: u32 },
+    Timeline { person_id: Option<PersonId> },
+}
+
+impl ToolView {
+    pub(crate) fn from_result(tool: &str, data: &Value, arguments: &Value) -> Option<Self> {
+        let id = |value: &Value| PersonId::new(value.as_str()?).ok();
+        match tool {
+            "person.search" if data.get("total")?.as_u64()? > 0 => Some(Self::Search {
+                query: arguments.get("query")?.as_str()?.to_owned(),
+            }),
+            "person.get" => Some(Self::Person {
+                person_id: id(data.pointer("/person/id")?)?,
+            }),
+            "tree.render" => Some(Self::Tree {
+                person_id: id(data.pointer("/root/id")?)?,
+                depth: optional_u32(arguments, "depth", 3).ok()?.clamp(1, 8),
+            }),
+            "timeline.render" => {
+                let subject = data.pointer("/timeline/subject")?;
+                let person_id = if subject.is_null() {
+                    None
+                } else {
+                    Some(id(subject.get("id")?)?)
+                };
+                Some(Self::Timeline { person_id })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Context handed to a tool implementation. Tools never own services.

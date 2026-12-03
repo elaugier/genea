@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::to_bytes;
@@ -16,12 +17,17 @@ use super::{ApiError, WebState};
 const MAX_BACKUP_BYTES: usize = 128 * 1024 * 1024;
 
 /// Navigation offered by the launcher between its two independent servers.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Workspace {
     Standard,
-    Home { demo: SocketAddr },
-    Demo { home: SocketAddr },
+    Home {
+        demo: SocketAddr,
+        config_path: PathBuf,
+    },
+    Demo {
+        home: SocketAddr,
+    },
 }
 
 pub(super) fn file_routes() -> Router<Arc<WebState>> {
@@ -32,9 +38,16 @@ pub(super) fn file_routes() -> Router<Arc<WebState>> {
 }
 
 pub(super) async fn workspace_info(State(web): State<Arc<WebState>>) -> Json<Value> {
+    let provider = web.orchestrator.as_ref().map(|assistant| {
+        json!({
+            "model": assistant.capabilities().model,
+            "demo": assistant.provider_id() == "fake",
+        })
+    });
     Json(json!({
         "workspace": web.workspace,
         "assistant": web.orchestrator.is_some(),
+        "provider": provider,
         "gedcom_limit": MAX_GEDCOM_BYTES,
         "backup_limit": MAX_BACKUP_BYTES,
     }))

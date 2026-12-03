@@ -366,6 +366,11 @@ impl Orchestrator {
                         arguments: call.arguments.clone(),
                         summary,
                         ok: true,
+                        view: tools::ToolView::from_result(
+                            &call.name,
+                            &outcome.data,
+                            &call.arguments,
+                        ),
                     },
                     proposal,
                 )
@@ -384,6 +389,7 @@ impl Orchestrator {
                         arguments: call.arguments.clone(),
                         summary,
                         ok: false,
+                        view: None,
                     },
                     None,
                 )

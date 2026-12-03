@@ -25,9 +25,9 @@
 
   <div class="shell">
     <nav class="sidebar" aria-label="Sections">
-      <button class="nav-item is-active" data-view="people" type="button">Personnes</button>
+      <button class="nav-item is-active" data-view="chat" type="button" aria-current="true">Assistant</button>
+      <button class="nav-item" data-view="people" type="button">Personnes et arbres</button>
       <button class="nav-item" data-view="timeline" type="button">Chronologie</button>
-      <button class="nav-item" data-view="chat" type="button">Assistant</button>
       <button class="nav-item" data-view="sources" type="button">Sources</button>
       <button class="nav-item" data-view="proposals" type="button">Propositions <span id="proposal-count" class="badge" hidden></span></button>
       <button class="nav-item" data-view="trash" type="button">Corbeille</button>
@@ -40,7 +40,7 @@
         <p><strong>Arbre de démonstration</strong> · Les changements sont temporaires.</p>
         <a id="demo-return" class="btn">Revenir à mon arbre</a>
       </div>
-      <section id="view-people" class="view" aria-labelledby="people-title">
+      <section id="view-people" class="view" aria-labelledby="people-title" hidden>
         <article id="first-run" class="card workspace-banner" hidden aria-labelledby="first-run-title">
           <div>
             <h2 id="first-run-title">Commencer votre généalogie</h2>
@@ -121,11 +121,11 @@
         <ol id="timeline" class="timeline"></ol>
       </section>
 
-      <section id="view-chat" class="view" aria-labelledby="chat-title" hidden>
+      <section id="view-chat" class="view" aria-labelledby="chat-title">
         <div class="view-head">
           <h2 id="chat-title">Assistant</h2>
-          <div class="chat-actions">
-            <span id="chat-status" class="muted" aria-live="polite">Prêt.</span>
+          <div id="chat-actions" class="chat-actions" hidden>
+            <span id="chat-status" class="muted" aria-live="polite"></span>
             <label class="conversation-picker">
               <span class="sr-only">Conversation enregistrée</span>
               <select id="chat-conversations" aria-label="Conversation enregistrée">
@@ -135,18 +135,38 @@
             <button id="chat-reset" class="btn" type="button">Nouvelle conversation</button>
           </div>
         </div>
-        <p class="muted">
-          Le fournisseur configuré répond en continu. Ses écritures deviennent des
-          propositions à confirmer : aucune mutation n’est appliquée automatiquement.
-        </p>
-        <div id="chat-log" class="chat-log" aria-live="polite">
-          <p class="empty">Posez une question sur vos données ou demandez une proposition.</p>
+        <p id="chat-loading" role="status">Vérification de la configuration de l’assistant…</p>
+        <article id="chat-setup" class="card chat-setup" hidden aria-labelledby="chat-setup-title">
+          <h3 id="chat-setup-title">Connecter un modèle pour discuter avec Genea</h3>
+          <p>Un modèle local peut utiliser votre arbre sur cette machine. La démo permet d’essayer la conversation avec un arbre fictif et quelques commandes simulées.</p>
+          <ol id="chat-setup-steps" hidden>
+            <li>Installez et démarrez Ollama, puis téléchargez le modèle avec <code>ollama pull gemma4:e4b</code>.</li>
+            <li>Ouvrez <code id="chat-config-path"></code> dans un éditeur. Remplacez les valeurs correspondantes dans la section <code>[ai]</code> en conservant les réglages de stockage.
+              <pre><code>[ai]
+provider = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "gemma4:e4b"
+allow_remote_data = false</code></pre>
+            </li>
+            <li>Redémarrez Genea et écrivez votre question ici.</li>
+          </ol>
+          <p id="chat-standalone" hidden>Ouvrez Genea avec le lanceur ou la commande <code>genea launch</code> pour voir les étapes de configuration.</p>
+          <div class="workspace-actions">
+            <a id="chat-demo-open" class="btn btn-accept" hidden>Essayer la conversation en démo</a>
+            <button id="chat-import" class="btn" type="button">Importer mon arbre</button>
+          </div>
+        </article>
+        <div id="chat-panel" hidden>
+          <p id="chat-provider" class="muted"></p>
+          <div id="chat-log" class="chat-log" aria-live="polite">
+            <p class="empty">Posez une question sur votre arbre ou demandez une proposition.</p>
+          </div>
+          <form id="chat-form" class="chat-form" autocomplete="off">
+            <label class="sr-only" for="chat-input">Message</label>
+            <textarea id="chat-input" rows="3" placeholder="Par exemple : montre-moi l’arbre de Marcel Verdier" disabled></textarea>
+            <button id="chat-send" class="btn btn-accept" type="submit" disabled>Envoyer</button>
+          </form>
         </div>
-        <form id="chat-form" class="chat-form" autocomplete="off">
-          <label class="sr-only" for="chat-input">Message</label>
-          <textarea id="chat-input" rows="3" placeholder="Ex. : cherche Aurélie, arbre de Marcel Verdier, crée une personne Jeanne Martin"></textarea>
-          <button id="chat-send" class="btn btn-accept" type="submit">Envoyer</button>
-        </form>
       </section>
 
       <section id="view-sources" class="view" aria-labelledby="sources-title" hidden>

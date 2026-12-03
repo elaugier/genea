@@ -6,7 +6,7 @@
 // Change notifications arrive over the same-origin WebSocket.
 
 const state = {
-  view: "people",
+  view: "chat",
   people: [],
   selected: null,
   person: null,
@@ -154,12 +154,15 @@ function switchView(view) {
     $(`#${id}`).hidden = name !== view;
   }
   for (const button of document.querySelectorAll(".nav-item")) {
-    button.classList.toggle("is-active", button.dataset.view === view);
+    const active = button.dataset.view === view;
+    button.classList.toggle("is-active", active);
+    if (active) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
   }
   $("#main").focus({ preventScroll: true });
   if (view === "people") loadPeople(state.search);
   if (view === "timeline") showTimeline(state.timelinePerson);
-  if (view === "chat") {
+  if (view === "chat" && !$("#chat-panel").hidden) {
     loadConversations();
     $("#chat-input").focus();
   }
@@ -182,10 +185,29 @@ async function loadWorkspace() {
     const data = await api("/api/workspace");
     fileLimits.gedcom = data.gedcom_limit;
     fileLimits.backup = data.backup_limit;
-    $('.nav-item[data-view="chat"]').hidden = !data.assistant;
+    $("#chat-loading").hidden = true;
+    $("#chat-setup").hidden = data.assistant;
+    $("#chat-panel").hidden = !data.assistant;
+    $("#chat-actions").hidden = !data.assistant;
+    $("#chat-standalone").hidden = data.workspace.kind !== "standard";
+    if (data.assistant) {
+      $("#chat-provider").textContent = data.provider.demo
+        ? "Mode démo · Quelques commandes sont simulées, par exemple « arbre de Marcel Verdier »."
+        : `Modèle configuré : ${data.provider.model}. Les propositions attendent votre confirmation.`;
+      $("#chat-input").disabled = false;
+      $("#chat-send").disabled = false;
+      if (state.view === "chat") {
+        loadConversations();
+        $("#chat-input").focus({ preventScroll: true });
+      }
+    }
     if (data.workspace.kind === "home") {
-      $("#demo-open").href = `http://${data.workspace.demo}/`;
-      $("#demo-open").hidden = false;
+      for (const id of ["demo-open", "chat-demo-open"]) {
+        $(`#${id}`).href = `http://${data.workspace.demo}/`;
+        $(`#${id}`).hidden = false;
+      }
+      $("#chat-config-path").textContent = data.workspace.config_path;
+      $("#chat-setup-steps").hidden = false;
     }
     if (data.workspace.kind === "demo") {
       $("#demo-return").href = `http://${data.workspace.home}/`;
@@ -193,7 +215,7 @@ async function loadWorkspace() {
       $("#first-run").hidden = true;
     }
   } catch (error) {
-    notify(`Impossible de charger les options de l’arbre. ${error.message}`, "error");
+    $("#chat-loading").textContent = `Impossible de lire la configuration de l’assistant. ${error.message}`;
   }
 }
 
@@ -331,10 +353,12 @@ $("#first-create").addEventListener("click", () => {
   updateProposalGroup();
   $("#proposal-name").focus();
 });
-$("#first-import").addEventListener("click", () => {
-  switchView("files");
-  $("#gedcom-file").focus();
-});
+for (const id of ["first-import", "chat-import"]) {
+  $(`#${id}`).addEventListener("click", () => {
+    switchView("files");
+    $("#gedcom-file").focus();
+  });
+}
 
 // -------------------------------------------------------------------- people
 
@@ -418,7 +442,7 @@ function resolvePersonInput(value, label) {
   throw new Error(`${label} introuvable : « ${text} ».`);
 }
 
-async function loadPerson(id) {
+async function loadPerson(id, { treeDepth = 3, showTree = false } = {}) {
   state.selected = id;
   for (const card of document.querySelectorAll(".person-card")) {
     card.classList.toggle("is-active", card.textContent.includes(id));
@@ -428,12 +452,14 @@ async function loadPerson(id) {
   try {
     const [person, tree] = await Promise.all([
       api(`/api/people/${encodeURIComponent(id)}`),
-      api(`/api/people/${encodeURIComponent(id)}/tree?depth=3`).catch(() => null),
+      api(`/api/people/${encodeURIComponent(id)}/tree?depth=${treeDepth}`).catch(() => null),
     ]);
+    if (state.selected !== id) return;
     state.person = person;
     renderPerson(person, tree);
+    if (showTree && state.view === "people") $("#person-tree").focus();
   } catch (error) {
-    failure(detail, error);
+    if (state.selected === id) failure(detail, error);
   }
 }
 
@@ -1008,7 +1034,7 @@ function renderPerson(detail, tree) {
   }
   fragments.push(mediaUploadForm(person.id));
 
-  fragments.push(sectionTitle("Arbre"));
+  fragments.push(node("h3", { id: "person-tree", class: "section-title", tabindex: "-1" }, "Arbre"));
   if (tree) {
     fragments.push(renderTree(tree));
   } else {
@@ -1837,6 +1863,42 @@ function renderChatProposals(proposals) {
   scrollChat();
 }
 
+function renderChatViews(message, toolCalls) {
+  const views = new Map();
+  for (const { view } of toolCalls) {
+    if (view) views.set(JSON.stringify(view), view);
+  }
+  if (!views.size) return;
+  const labels = {
+    search: "Ouvrir la recherche",
+    person: "Voir la fiche",
+    tree: "Voir l’arbre",
+    timeline: "Voir la chronologie",
+  };
+  const actions = node("div", { class: "workspace-actions chat-views" });
+  for (const view of views.values()) {
+    actions.append(node("button", {
+      class: "btn",
+      type: "button",
+      onClick: () => {
+        if (view.kind === "search") {
+          state.search = view.query;
+          $("#people-search").value = view.query;
+          switchView("people");
+        } else if (view.kind === "timeline") {
+          state.timelinePerson = view.person_id;
+          switchView("timeline");
+        } else {
+          switchView("people");
+          loadPerson(view.person_id, { treeDepth: view.depth, showTree: view.kind === "tree" });
+        }
+      },
+    }, labels[view.kind]));
+  }
+  message.append(actions);
+  scrollChat();
+}
+
 async function streamChat(payload, handlers) {
   if (!state.writeToken) await acquireWriteToken();
   if (!state.writeToken) throw new Error("jeton d’écriture indisponible");
@@ -1925,6 +1987,7 @@ async function submitChat(event) {
             assistant.body.textContent = outcome.reply;
           }
           const proposals = outcome.proposals || [];
+          renderChatViews(assistant.wrapper, outcome.tool_calls || []);
           renderChatProposals(proposals);
           if (proposals.length > 0) {
             notify(

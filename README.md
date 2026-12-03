@@ -2,10 +2,12 @@
 
 Une généalogie locale, conversationnelle et vérifiable.
 
-`genea` est une application de généalogie « local-first » : les données restent
-dans une base SQLite et un répertoire de médias que vous contrôlez. L'interface
-principale est conversationnelle, mais toutes les opérations importantes
-existent aussi comme commandes explicites, sans modèle de langage.
+`genea` est un assistant conversationnel de recherche généalogique. Posez une
+question dans le terminal ou dans le navigateur, puis ouvrez les fiches, les
+arbres et les chronologies liés à la réponse. L’interface web permet aussi de
+relire les notes et de joindre des médias. Les données restent dans une base
+SQLite et un répertoire de médias que vous contrôlez. Les opérations importantes
+restent accessibles par des commandes explicites, sans modèle de langage.
 
 Ce dépôt contient un MVP fonctionnel, pas une maquette :
 
@@ -94,8 +96,15 @@ Le navigateur ouvre Genea sur la boucle locale. Gardez la fenêtre du lanceur
 ouverte pendant votre session. Les données restent dans `%LOCALAPPDATA%\Genea`
 entre les lancements et les mises à jour de l’archive.
 
-Au premier lancement, créez un arbre, importez un GEDCOM ou ouvrez la démo.
-Les modifications de la démo restent dans un espace temporaire séparé.
+Genea ouvre l’onglet **Assistant**. Tant qu’un modèle n’est pas configuré, cet
+onglet affiche les étapes de connexion à Ollama et l’accès à une conversation
+de démonstration. La démo utilise un arbre fictif séparé et quelques commandes
+simulées. Une fois le modèle configuré, vous pouvez poser vos questions dès
+l’ouverture et retrouver les fiches, les arbres et les pièces jointes dans
+**Personnes et arbres**.
+
+Utilisez **Import et sauvegarde** pour importer un GEDCOM, ou
+**Personnes et arbres** pour créer un arbre de zéro.
 Depuis le terminal, `genea launch` ouvre la même interface. Pour ouvrir un projet
 créé précédemment avec `init`, utilisez `genea --config chemin/vers/genea.toml launch`.
 

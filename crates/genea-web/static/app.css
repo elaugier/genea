@@ -661,12 +661,26 @@ pre {
   color: inherit;
 }
 
-.chat-actions {
+.chat-actions:not([hidden]) {
   display: flex;
   flex-wrap: wrap;
   gap: 0.6rem;
   align-items: center;
 }
+
+.chat-setup pre {
+  padding: 0.65rem;
+  overflow: auto;
+  background: var(--surface-alt);
+  border-radius: 6px;
+}
+
+.chat-setup li + li {
+  margin-top: 0.45rem;
+}
+
+#chat-config-path { overflow-wrap: anywhere; }
+.chat-views { margin-top: 0.3rem; }
 
 .chat-log {
   display: flex;

@@ -13,6 +13,7 @@ pub async fn run(explicit: Option<&Path>, no_browser: bool) -> Result<()> {
         Some(path) => path.to_path_buf(),
         None => data_directory()?.join("genea.toml"),
     };
+    let path = std::path::absolute(path)?;
     Config::ensure_file(&path)?;
     let config = Config::load(&path)?;
     let address: SocketAddr = config.web.address.parse().context("adresse web invalide")?;
@@ -45,7 +46,10 @@ pub async fn run(explicit: Option<&Path>, no_browser: bool) -> Result<()> {
     let home_router = workspace_router(
         runtime.application,
         assistant,
-        Workspace::Home { demo: demo_address },
+        Workspace::Home {
+            demo: demo_address,
+            config_path: path.clone(),
+        },
     );
     let demo_router = workspace_router(
         demo.application,

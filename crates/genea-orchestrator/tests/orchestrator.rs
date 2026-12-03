@@ -200,6 +200,14 @@ async fn tree_flow_chains_search_then_render() {
     assert!(outcome.reply.contains("Arbre de Nour Haddad"));
     assert!(outcome.reply.contains("fournisseur factice"));
     assert!(outcome.proposals.is_empty());
+    let traces = serde_json::to_value(&outcome.tool_calls).expect("serializable tool traces");
+    assert_eq!(traces[0]["view"]["kind"], "search");
+    assert_eq!(traces[0]["view"]["query"], "Nour");
+    assert_eq!(traces[1]["view"]["kind"], "tree");
+    assert_eq!(
+        traces[1]["view"]["person_id"],
+        traces[1]["arguments"]["person_id"]
+    );
 }
 
 #[tokio::test]
@@ -229,6 +237,9 @@ async fn a_global_timeline_needs_no_person() {
         .expect("chat");
     assert_eq!(tool_names(&outcome), vec!["timeline.render"]);
     assert!(outcome.reply.contains("Chronologie générale"));
+    let traces = serde_json::to_value(&outcome.tool_calls).expect("serializable tool traces");
+    assert_eq!(traces[0]["view"]["kind"], "timeline");
+    assert!(traces[0]["view"]["person_id"].is_null());
 }
 
 #[tokio::test]
