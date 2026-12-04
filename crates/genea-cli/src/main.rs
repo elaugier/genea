@@ -62,11 +62,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Ouvre Genea dans le navigateur, avec un arbre de démonstration isolé.
+    /// Ouvre Genea dans le terminal, avec des vues web à la demande.
     Launch {
-        /// Affiche l'adresse sans ouvrir le navigateur.
+        /// Ouvre directement l’interface web.
+        #[arg(long)]
+        web: bool,
+        /// Lance l’interface web et affiche son adresse, sans ouvrir le navigateur.
         #[arg(long)]
         no_browser: bool,
+        /// Ouvre une démonstration temporaire dans le terminal.
+        #[arg(long, conflicts_with_all = ["web", "no_browser"])]
+        demo: bool,
     },
     /// Crée la configuration, la base et le répertoire de médias.
     Init {
@@ -353,7 +359,11 @@ async fn main() -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     let json_output = cli.json;
     match cli.command {
-        Command::Launch { no_browser } => launch::run(cli.config.as_deref(), no_browser).await,
+        Command::Launch {
+            web,
+            no_browser,
+            demo,
+        } => launch::run(cli.config.as_deref(), web, no_browser, demo).await,
         Command::Init { demo } => cmd_init(cli.config.as_deref(), demo, json_output).await,
         Command::Doctor => {
             let config = Config::load_optional(cli.config.as_deref())?;

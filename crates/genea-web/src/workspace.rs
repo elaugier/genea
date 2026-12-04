@@ -21,6 +21,9 @@ const MAX_BACKUP_BYTES: usize = 128 * 1024 * 1024;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Workspace {
     Standard,
+    Companion {
+        demo: bool,
+    },
     Home {
         demo: SocketAddr,
         config_path: PathBuf,

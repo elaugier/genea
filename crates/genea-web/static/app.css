@@ -682,6 +682,13 @@ pre {
 #chat-config-path { overflow-wrap: anywhere; }
 .chat-views { margin-top: 0.3rem; }
 
+.companion .nav-item:is([data-view="chat"], [data-view="proposals"], [data-view="trash"], [data-view="audit"]),
+.companion .entry-actions,
+.companion .person-admin,
+.companion #first-run {
+  display: none;
+}
+
 .chat-log {
   display: flex;
   flex-direction: column;

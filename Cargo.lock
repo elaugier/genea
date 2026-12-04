@@ -899,6 +899,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -1039,12 +1040,16 @@ dependencies = [
  "chrono",
  "crossterm 0.28.1",
  "genea-ai-api",
+ "genea-ai-fake",
  "genea-application",
  "genea-domain",
+ "genea-media-local",
  "genea-orchestrator",
  "genea-storage-api",
+ "genea-storage-sqlite",
  "ratatui",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

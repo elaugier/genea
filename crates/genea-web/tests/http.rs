@@ -256,6 +256,32 @@ async fn write_token(app: &Router) -> String {
     value["token"].as_str().expect("token").to_owned()
 }
 
+#[tokio::test]
+async fn companion_serves_results_without_web_chat_or_proposal_decisions() {
+    let harness = harness().await;
+    let app = genea_web::workspace_router(
+        harness.application.clone(),
+        None,
+        genea_web::Workspace::Companion { demo: true },
+    );
+    let (status, workspace) = oneshot_json(&app, get("/api/workspace")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(workspace["workspace"]["kind"], "companion");
+    let token = write_token(&app).await;
+    for path in ["/api/chat", "/api/proposals/placeholder/accept"] {
+        let (status, _) =
+            oneshot_json(&app, post(path, Some(&token), &serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, tree) = oneshot_json(
+        &app,
+        get(&format!("/api/people/{}/tree?depth=3", harness.root_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tree["root"]["id"], harness.root_id);
+}
+
 async fn oneshot_text(app: &Router, request: Request<Body>) -> (StatusCode, String, String) {
     let response = app.clone().oneshot(request).await.expect("router response");
     let status = response.status();

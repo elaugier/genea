@@ -828,7 +828,7 @@ async fn resolve_person_reference(context: &ToolContext<'_>, id: PersonId) -> To
         }
         let explanation = match status {
             ProposalStatus::Pending => {
-                "la proposition de création attend le bouton Accepter de Genea. Demande à l’utilisateur de l’accepter, puis reprends au prochain message"
+                "la proposition de création attend une décision dans Genea (/accepter dans le terminal ou le bouton Accepter dans le navigateur). Demande à l’utilisateur de l’accepter, puis reprends au prochain message"
             }
             ProposalStatus::Accepted => {
                 "la proposition a été acceptée, mais aucune fiche active unique n’a pu être rattachée. Recherche la personne avec person.search avant de poursuivre"

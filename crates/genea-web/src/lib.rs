@@ -112,6 +112,7 @@ pub fn workspace_router(
     orchestrator: Option<Arc<Orchestrator>>,
     workspace: Workspace,
 ) -> Router {
+    let companion = matches!(workspace, Workspace::Companion { .. });
     let state = Arc::new(WebState {
         application,
         orchestrator,
@@ -122,15 +123,18 @@ pub fn workspace_router(
     });
     // Writing routes refuse requests without the per-process token before any
     // body is read, so no attacker-controlled payload is even parsed.
-    let writes = Router::new()
-        .route("/api/proposals", post(create_proposal))
-        .route("/api/proposals/{id}/accept", post(accept_proposal))
-        .route("/api/proposals/{id}/reject", post(reject_proposal))
-        .route(
-            "/api/media/propose",
-            post(propose_media).route_layer(DefaultBodyLimit::max(MAX_MEDIA_BODY_BYTES)),
-        )
-        .route("/api/chat", post(chat))
+    let mut writes = Router::new().route(
+        "/api/media/propose",
+        post(propose_media).route_layer(DefaultBodyLimit::max(MAX_MEDIA_BODY_BYTES)),
+    );
+    if !companion {
+        writes = writes
+            .route("/api/proposals", post(create_proposal))
+            .route("/api/proposals/{id}/accept", post(accept_proposal))
+            .route("/api/proposals/{id}/reject", post(reject_proposal))
+            .route("/api/chat", post(chat));
+    }
+    let writes = writes
         .layer(DefaultBodyLimit::max(MAX_WRITE_BODY_BYTES))
         .merge(workspace::file_routes())
         .layer(middleware::from_fn_with_state(state.clone(), write_guard));

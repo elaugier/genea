@@ -185,6 +185,13 @@ async function loadWorkspace() {
     const data = await api("/api/workspace");
     fileLimits.gedcom = data.gedcom_limit;
     fileLimits.backup = data.backup_limit;
+    if (data.workspace.kind === "companion") {
+      document.body.classList.add("companion");
+      $("#demo-banner").hidden = !data.workspace.demo;
+      $("#demo-return").hidden = true;
+      openCompanionView();
+      return;
+    }
     $("#chat-loading").hidden = true;
     $("#chat-setup").hidden = data.assistant;
     $("#chat-panel").hidden = !data.assistant;
@@ -216,6 +223,31 @@ async function loadWorkspace() {
     }
   } catch (error) {
     $("#chat-loading").textContent = `Impossible de lire la configuration de l’assistant. ${error.message}`;
+  }
+}
+
+function openCompanionView() {
+  const params = new URLSearchParams(location.search);
+  const view = params.get("view");
+  const person = params.get("person");
+  if (view === "timeline") {
+    state.timelinePerson = person;
+    switchView("timeline");
+    return;
+  }
+  if (view === "files") {
+    switchView("files");
+    return;
+  }
+  state.search = view === "search" ? params.get("q") || "" : "";
+  $("#people-search").value = state.search;
+  switchView("people");
+  if (person && ["person", "tree", "media"].includes(view)) {
+    const treeDepth = Math.max(1, Math.min(8, parseInt(params.get("depth"), 10) || 3));
+    loadPerson(person, {
+      treeDepth,
+      section: view === "tree" || view === "media" ? view : null,
+    });
   }
 }
 
@@ -442,7 +474,7 @@ function resolvePersonInput(value, label) {
   throw new Error(`${label} introuvable : « ${text} ».`);
 }
 
-async function loadPerson(id, { treeDepth = 3, showTree = false } = {}) {
+async function loadPerson(id, { treeDepth = 3, section = null } = {}) {
   state.selected = id;
   for (const card of document.querySelectorAll(".person-card")) {
     card.classList.toggle("is-active", card.textContent.includes(id));
@@ -457,7 +489,7 @@ async function loadPerson(id, { treeDepth = 3, showTree = false } = {}) {
     if (state.selected !== id) return;
     state.person = person;
     renderPerson(person, tree);
-    if (showTree && state.view === "people") $("#person-tree").focus();
+    if (section && state.view === "people") $(`#person-${section}`).focus();
   } catch (error) {
     if (state.selected === id) failure(detail, error);
   }
@@ -506,7 +538,10 @@ async function submitMediaUpload(event, personId) {
   if (caption) params.set("caption", caption);
   try {
     const view = await apiUpload(`/api/media/propose?${params.toString()}`, data);
-    notify(`Média « ${file.name} » mis en attente ; acceptez la proposition pour l’associer.`, "ok");
+    const approval = document.body.classList.contains("companion")
+      ? `tapez /accepter ${view.proposal.id} dans le terminal pour l’associer`
+      : "acceptez la proposition pour l’associer";
+    notify(`Média « ${file.name} » mis en attente · ${approval}.`, "ok");
     form.reset();
     refreshPendingCount();
     if (state.view === "proposals") loadProposals();
@@ -1003,7 +1038,7 @@ function renderPerson(detail, tree) {
     fragments.push(assertions);
   }
 
-  fragments.push(sectionTitle("Médias"));
+  fragments.push(node("h3", { id: "person-media", class: "section-title", tabindex: "-1" }, "Médias"));
   if (detail.media.length === 0) {
     fragments.push(node("p", { class: "empty" }, "Aucun média."));
   } else {
@@ -1890,7 +1925,7 @@ function renderChatViews(message, toolCalls) {
           switchView("timeline");
         } else {
           switchView("people");
-          loadPerson(view.person_id, { treeDepth: view.depth, showTree: view.kind === "tree" });
+          loadPerson(view.person_id, { treeDepth: view.depth, section: view.kind === "tree" ? "tree" : null });
         }
       },
     }, labels[view.kind]));

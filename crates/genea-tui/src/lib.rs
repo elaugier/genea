@@ -8,6 +8,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, stdout};
+use std::path::Path;
 use std::sync::Arc;
 
 use crossterm::event::{
@@ -27,6 +28,7 @@ use genea_domain::{
     Source, SourceKind, SpousalKind,
 };
 use genea_orchestrator::Orchestrator;
+use genea_orchestrator::tools::ToolView;
 use genea_storage_api::{PageRequest, PersonFilter, ProposalStatus, StoreStats};
 use ratatui::Frame;
 use ratatui::Terminal;
@@ -43,6 +45,9 @@ Commandes explicites (aucune IA requise) :
   /personne <nom|id>          fiche complète
   /arbre [nom|id]             arbre (utilise la sélection courante)
   /chronologie [nom|id]       chronologie d'une personne, ou globale
+  /voir [nom|id]              ouvre le résultat de la conversation ou une fiche dans le navigateur
+  /medias [nom|id]            ouvre les pièces jointes de la personne et permet d’en joindre
+  /fichiers                  ouvre l’import, l’export et la sauvegarde dans le navigateur
   /sources                    liste des sources
   /propositions               toutes les propositions
   /accepter [id]              accepte une proposition (une seule en attente = id facultatif)
@@ -52,6 +57,7 @@ Commandes explicites (aucune IA requise) :
   /evenement <type> <nom> [date] [lieu]
   /source <titre> [type]
   /conversations              liste les conversations
+  /reprendre <id>             reprend une conversation enregistrée
   /nouvelle                   démarre une nouvelle conversation
   /etat                       état du stockage et du fournisseur
   /quitter                    quitte
@@ -81,6 +87,14 @@ enum View {
     Sources(Vec<Source>),
 }
 
+pub enum CompanionView {
+    Result(ToolView),
+    Media(PersonId),
+    Files,
+}
+
+type OpenCompanion = Box<dyn FnMut(CompanionView) -> Result<String, String> + Send>;
+
 pub struct Tui {
     application: Arc<Application>,
     orchestrator: Arc<Orchestrator>,
@@ -89,6 +103,8 @@ pub struct Tui {
     input: String,
     conversation_id: Option<String>,
     selected_person: Option<PersonId>,
+    last_result: Option<ToolView>,
+    companion: Option<OpenCompanion>,
     stats: Option<StoreStats>,
     pending_proposals: usize,
     scroll: u16,
@@ -109,6 +125,8 @@ impl Tui {
             input: String::new(),
             conversation_id: None,
             selected_person: None,
+            last_result: None,
+            companion: None,
             stats: None,
             pending_proposals: 0,
             scroll: 0,
@@ -129,6 +147,31 @@ impl Tui {
         tui
     }
 
+    #[must_use]
+    pub fn with_companion(
+        mut self,
+        open: impl FnMut(CompanionView) -> Result<String, String> + Send + 'static,
+        config_path: Option<&Path>,
+    ) -> Self {
+        self.companion = Some(Box::new(open));
+        if self.orchestrator.provider_id() == "fake" {
+            if let Some(path) = config_path {
+                self.push_system(format!(
+                    "Mode hors ligne : quelques commandes simulées. Pour connecter une IA, configurez [ai] dans {} puis relancez Genea.",
+                    path.display()
+                ));
+            } else {
+                self.push_system(
+                    "Démo : arbre fictif. Essayez « arbre de Marcel Verdier », puis /voir.",
+                );
+            }
+        }
+        self.push_system(
+            "Pour visualiser le dernier résultat : /voir. Pour importer un GEDCOM : /fichiers.",
+        );
+        self
+    }
+
     async fn restore_recent_conversation(&mut self) {
         let Ok(page) = self.application.list_conversations(1).await else {
             return;
@@ -136,13 +179,24 @@ impl Tui {
         let Some(conversation) = page.items.first() else {
             return;
         };
-        let Ok(messages) = self
+        let _ = self.resume_conversation(&conversation.id).await;
+    }
+
+    async fn resume_conversation(&mut self, id: &str) -> Result<(), String> {
+        let conversation = self
             .application
-            .conversation_messages(&conversation.id)
+            .get_conversation(id)
             .await
-        else {
-            return;
-        };
+            .map_err(|error| error.user_message())?
+            .ok_or_else(|| format!("Conversation introuvable : {id}"))?;
+        let messages = self
+            .application
+            .conversation_messages(id)
+            .await
+            .map_err(|error| error.user_message())?;
+        self.messages.clear();
+        self.last_result = None;
+        self.selected_person = None;
         for message in messages.into_iter().rev().take(40).rev() {
             let role = match message.role {
                 genea_storage_api::MessageRole::User => ChatRole::User,
@@ -158,7 +212,9 @@ impl Tui {
                 text: message.content,
             });
         }
-        self.conversation_id = Some(conversation.id.clone());
+        self.conversation_id = Some(conversation.id);
+        self.set_view(View::Chat);
+        Ok(())
     }
 
     pub async fn run(mut self) -> io::Result<()> {
@@ -306,6 +362,7 @@ impl Tui {
     }
 
     async fn send_to_assistant(&mut self, text: String) {
+        self.set_view(View::Chat);
         self.push(ChatRole::User, text.clone());
         match self
             .orchestrator
@@ -315,6 +372,25 @@ impl Tui {
             Ok(outcome) => {
                 self.conversation_id = Some(outcome.conversation_id.clone());
                 self.push(ChatRole::Assistant, outcome.reply);
+                if self.companion.is_some()
+                    && let Some(view) = outcome
+                        .tool_calls
+                        .iter()
+                        .rev()
+                        .find_map(|trace| trace.view.clone())
+                {
+                    if let Some(id) = match &view {
+                        ToolView::Person { person_id } | ToolView::Tree { person_id, .. } => {
+                            Some(person_id)
+                        }
+                        ToolView::Timeline { person_id } => person_id.as_ref(),
+                        ToolView::Search { .. } => None,
+                    } {
+                        self.selected_person = Some(id.clone());
+                    }
+                    self.last_result = Some(view);
+                    self.push_system("Tapez /voir pour ouvrir ce résultat dans le navigateur.");
+                }
                 for proposal in &outcome.proposals {
                     self.push_system(format!(
                         "Proposition en attente [{}] : {} — /accepter {} ou /rejeter {}",
@@ -365,6 +441,9 @@ impl Tui {
                 self.open_timeline(query.as_deref()).await;
             }
             "sources" => self.open_sources().await,
+            "voir" => self.open_result(args.join(" ").trim()).await,
+            "medias" | "médias" => self.open_media(args.join(" ").trim()).await,
+            "fichiers" => self.open_companion(CompanionView::Files),
             "propositions" | "proposals" => self.open_proposals().await,
             "accepter" | "accept" => self.decide_proposal(true, first_arg(args)).await,
             "rejeter" | "reject" => self.decide_proposal(false, first_arg(args)).await,
@@ -379,8 +458,21 @@ impl Tui {
             "evenement" | "événement" | "event" => self.create_event(args).await,
             "source" => self.create_source(args).await,
             "conversations" => self.list_conversations().await,
+            "reprendre" => {
+                if let Some(id) = first_arg(args) {
+                    if let Err(message) = self.resume_conversation(&id).await {
+                        self.push_error(message);
+                    }
+                } else {
+                    self.push_error(
+                        "Usage : /reprendre <id>. Tapez /conversations pour trouver l’identifiant.",
+                    );
+                }
+            }
             "nouvelle" | "newchat" => {
                 self.conversation_id = None;
+                self.last_result = None;
+                self.selected_person = None;
                 self.push_system(
                     "Nouvelle conversation : le prochain message commencera un fil neuf.",
                 );
@@ -389,6 +481,64 @@ impl Tui {
             other => self.push_error(format!(
                 "Commande inconnue : /{other}. Tapez /aide pour la liste."
             )),
+        }
+    }
+
+    async fn open_result(&mut self, query: &str) {
+        if query.is_empty() {
+            if let Some(view) = self.last_result.clone() {
+                self.open_companion(CompanionView::Result(view));
+            } else if let Some(id) = self.selected_person.clone() {
+                self.open_companion(CompanionView::Result(ToolView::Person { person_id: id }));
+            } else {
+                self.push_error(
+                    "Demandez d’abord un résultat à l’assistant ou indiquez /voir <nom|id>.",
+                );
+            }
+        } else {
+            match self.resolve_person(query).await {
+                Ok(person) => {
+                    self.selected_person = Some(person.id.clone());
+                    self.open_companion(CompanionView::Result(ToolView::Person {
+                        person_id: person.id,
+                    }));
+                }
+                Err(message) => self.push_error(message),
+            }
+        }
+    }
+
+    async fn open_media(&mut self, query: &str) {
+        let id = if query.is_empty() {
+            let Some(id) = self.selected_person.clone() else {
+                self.push_error("Précisez la personne : /medias <nom|id>.");
+                return;
+            };
+            id
+        } else {
+            match self.resolve_person(query).await {
+                Ok(person) => person.id,
+                Err(message) => {
+                    self.push_error(message);
+                    return;
+                }
+            }
+        };
+        self.selected_person = Some(id.clone());
+        self.open_companion(CompanionView::Media(id));
+    }
+
+    fn open_companion(&mut self, view: CompanionView) {
+        self.set_view(View::Chat);
+        if let Some(companion) = self.companion.as_mut() {
+            match companion(view) {
+                Ok(url) => self.push_system(format!("Vue ouverte dans le navigateur. {url}")),
+                Err(message) => self.push_error(message),
+            }
+        } else {
+            self.push_error(
+                "Pour disposer des vues web, ouvrez Genea avec le lanceur ou genea launch.",
+            );
         }
     }
 
@@ -451,6 +601,9 @@ impl Tui {
         };
         match self.application.person_detail(&person.id).await {
             Ok(detail) => {
+                self.last_result = Some(ToolView::Person {
+                    person_id: person.id.clone(),
+                });
                 self.selected_person = Some(person.id);
                 self.set_view(View::Person(Box::new(detail)));
             }
@@ -475,6 +628,10 @@ impl Tui {
         };
         match self.application.tree(&id, 3).await {
             Ok(tree) => {
+                self.last_result = Some(ToolView::Tree {
+                    person_id: id.clone(),
+                    depth: 3,
+                });
                 self.selected_person = Some(id);
                 self.set_view(View::Tree(Box::new(tree)));
             }
@@ -500,6 +657,9 @@ impl Tui {
             .await
         {
             Ok(timeline) => {
+                self.last_result = Some(ToolView::Timeline {
+                    person_id: person.as_ref().map(|person| person.id.clone()),
+                });
                 if let Some(person) = person {
                     self.selected_person = Some(person.id);
                 }
@@ -522,6 +682,27 @@ impl Tui {
     }
 
     async fn open_proposals(&mut self) {
+        if self.companion.is_some() {
+            match self
+                .application
+                .list_proposals(Some(ProposalStatus::Pending))
+                .await
+            {
+                Ok(pending) if pending.is_empty() => {
+                    self.push_system("Aucune proposition en attente.");
+                }
+                Ok(pending) => {
+                    for view in pending {
+                        self.push_system(format!(
+                            "{} — /accepter {} ou /rejeter {}",
+                            view.proposal.title, view.proposal.id, view.proposal.id
+                        ));
+                    }
+                }
+                Err(error) => self.push_error(error.user_message()),
+            }
+            return;
+        }
         match self.application.list_proposals(None).await {
             Ok(proposals) => {
                 if proposals.is_empty() {
@@ -816,12 +997,12 @@ impl Tui {
 
     async fn handle_ui_event(&mut self, event: UiEvent) {
         match event {
-            UiEvent::ViewRequested { view, target } => {
+            UiEvent::ViewRequested { view, target } if self.companion.is_none() => {
                 self.open_requested_view(&view, target.as_deref()).await;
             }
             UiEvent::Status { message } => self.push_system(message),
             UiEvent::DataChanged { .. } => self.refresh_status().await,
-            UiEvent::SelectionChanged { .. } => {}
+            UiEvent::ViewRequested { .. } | UiEvent::SelectionChanged { .. } => {}
         }
     }
 
@@ -1427,6 +1608,65 @@ fn relationship_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_keeps_the_conversation_and_opens_requested_results() {
+        let directory = tempfile::tempdir().expect("demo directory");
+        let store =
+            Arc::new(genea_storage_sqlite::SqliteStore::open_in_memory().expect("database"));
+        let media = genea_media_local::LocalMediaStore::open(directory.path())
+            .await
+            .expect("media");
+        let application = Arc::new(Application::new(
+            store.clone(),
+            Arc::new(media),
+            store.clone(),
+            store.clone(),
+            store,
+        ));
+        application.migrate().await.expect("schema");
+        genea_application::demo::seed_demo(&application)
+            .await
+            .expect("demo records");
+        let orchestrator = Arc::new(Orchestrator::new(
+            application.clone(),
+            Arc::new(genea_ai_fake::FakeProvider::new()),
+        ));
+        let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = actions.clone();
+        let mut ui = Tui::new(application, orchestrator).await.with_companion(
+            move |view| {
+                capture.lock().expect("actions").push(view);
+                Ok("http://127.0.0.1:12345/".to_owned())
+            },
+            None,
+        );
+
+        ui.send_to_assistant("arbre de Marcel Verdier".to_owned())
+            .await;
+        assert!(
+            actions.lock().expect("actions").is_empty(),
+            "the model cannot open the browser"
+        );
+        let conversation = ui.conversation_id.clone().expect("conversation");
+        let selected = ui.selected_person.clone().expect("tree root");
+        ui.run_command("/voir").await;
+        ui.run_command("/medias").await;
+        ui.run_command("/fichiers").await;
+        {
+            let actions = actions.lock().expect("actions");
+            assert!(
+                matches!(&actions[0], CompanionView::Result(ToolView::Tree { person_id, .. }) if *person_id == selected)
+            );
+            assert!(matches!(&actions[1], CompanionView::Media(id) if *id == selected));
+            assert!(matches!(&actions[2], CompanionView::Files));
+        }
+        assert!(matches!(ui.view, View::Chat));
+        ui.run_command("/nouvelle").await;
+        assert!(ui.last_result.is_none());
+        ui.run_command(&format!("/reprendre {conversation}")).await;
+        assert_eq!(ui.conversation_id.as_deref(), Some(conversation.as_str()));
+    }
 
     #[test]
     fn quoted_arguments_keep_spaces() {

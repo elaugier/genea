@@ -3,7 +3,7 @@
 Une généalogie locale, conversationnelle et vérifiable.
 
 `genea` est un assistant conversationnel de recherche généalogique. Posez une
-question dans le terminal ou dans le navigateur, puis ouvrez les fiches, les
+question dans le terminal, puis ouvrez dans le navigateur les fiches, les
 arbres et les chronologies liés à la réponse. L’interface web permet aussi de
 relire les notes et de joindre des médias. Les données restent dans une base
 SQLite et un répertoire de médias que vous contrôlez. Les opérations importantes
@@ -92,21 +92,24 @@ GPU/NPU dépend de ce serveur et de son backend.
 ## Démarrage rapide
 
 Sous Windows, décompressez l’archive et double-cliquez sur **Ouvrir Genea.cmd**.
-Le navigateur ouvre Genea sur la boucle locale. Gardez la fenêtre du lanceur
-ouverte pendant votre session. Les données restent dans `%LOCALAPPDATA%\Genea`
+La conversation s’ouvre dans le terminal. Les données restent dans `%LOCALAPPDATA%\Genea`
 entre les lancements et les mises à jour de l’archive.
 
-Genea ouvre l’onglet **Assistant**. Tant qu’un modèle n’est pas configuré, cet
-onglet affiche les étapes de connexion à Ollama et l’accès à une conversation
-de démonstration. La démo utilise un arbre fictif séparé et quelques commandes
-simulées. Une fois le modèle configuré, vous pouvez poser vos questions dès
-l’ouverture et retrouver les fiches, les arbres et les pièces jointes dans
-**Personnes et arbres**.
+- `/voir` ouvre dans le navigateur le dernier résultat de la conversation.
+- `/medias "Prénom Nom"` ouvre ses pièces jointes. Après un téléversement,
+  acceptez la proposition dans le terminal avec la commande affichée.
+- `/fichiers` ouvre l’import GEDCOM, l’export et la sauvegarde.
+- `/nouveau "Prénom Nom"` crée une première fiche sans modèle.
 
-Utilisez **Import et sauvegarde** pour importer un GEDCOM, ou
-**Personnes et arbres** pour créer un arbre de zéro.
-Depuis le terminal, `genea launch` ouvre la même interface. Pour ouvrir un projet
-créé précédemment avec `init`, utilisez `genea --config chemin/vers/genea.toml launch`.
+Le navigateur s’ouvre à la demande sur une adresse locale pendant la session.
+Pour connecter un vrai modèle, suivez la section précédente avec le
+`genea.toml` affiché dans le terminal, puis relancez Genea.
+
+La commande `genea launch --demo` démarre une session séparée avec un arbre
+fictif et quelques commandes simulées. Essayez `arbre de Marcel Verdier`, puis
+`/voir`. Pour ouvrir un projet créé avec `init`, utilisez
+`genea --config chemin/vers/genea.toml launch`. La commande `genea launch --web`
+ouvre directement l’interface web complète pour les sessions dans le navigateur.
 
 ### Développement depuis les sources
 
@@ -190,6 +193,9 @@ Commandes explicites (aucune IA requise) :
 /personne <nom|id>          fiche complète
 /arbre [nom|id]             arbre (utilise la sélection courante)
 /chronologie [nom|id]       chronologie d'une personne, ou globale
+/voir [nom|id]              résultat de la conversation ou fiche dans le navigateur
+/medias [nom|id]            ouvre les pièces jointes dans le navigateur
+/fichiers                  ouvre l’import, l’export et la sauvegarde
 /sources                    liste des sources
 /propositions               toutes les propositions
 /accepter [id]              accepte une proposition
@@ -199,6 +205,7 @@ Commandes explicites (aucune IA requise) :
 /evenement <type> <nom> [date] [lieu]
 /source <titre> [type]
 /conversations              liste les conversations
+/reprendre <id>             reprend une conversation enregistrée
 /nouvelle                   démarre une nouvelle conversation
 /etat                       état du stockage et du fournisseur
 /quitter                    quitte
@@ -206,8 +213,15 @@ Commandes explicites (aucune IA requise) :
 
 Le texte libre est envoyé au fournisseur configuré. Ses écritures ne sont
 jamais appliquées directement : elles deviennent des propositions.
+Les commandes qui ouvrent le navigateur sont disponibles avec `genea launch`.
+Appuyez sur Échap pour revenir au chat depuis une vue du terminal.
 
 ## Interface web
+
+Depuis le lanceur terminal, les vues web servent à lire les résultats, à
+joindre des médias et aux opérations sur fichiers. Les propositions de médias
+se décident dans le terminal. Pour une session entièrement dans le navigateur,
+utilisez `genea launch --web` ou `genea serve`.
 
 L'interface web reprend les lectures de la TUI et ajoute :
 
