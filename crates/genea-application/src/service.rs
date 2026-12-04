@@ -2481,6 +2481,36 @@ impl Application {
         Ok(Some(ProposalView { proposal, mutation }))
     }
 
+    /// Resolves a person-creation proposal from this conversation only. The creation audit
+    /// identifies the actual record, including for proposals accepted by earlier versions.
+    pub async fn conversation_person_proposal(
+        &self,
+        conversation_id: &str,
+        proposal_id: &str,
+    ) -> AppResult<Option<(ProposalStatus, Option<PersonId>)>> {
+        let Some(proposal) = self.proposals.get_proposal(proposal_id).await? else {
+            return Ok(None);
+        };
+        if proposal.conversation_id.as_deref() != Some(conversation_id)
+            || !matches!(
+                Self::parse_proposal_mutation(&proposal)?,
+                ProposedMutation::CreatePerson(_)
+            )
+        {
+            return Ok(None);
+        }
+        let mut person_id = None;
+        if proposal.status == ProposalStatus::Accepted {
+            let actor = Actor::approval(&proposal.actor, &proposal.id);
+            if let Some(id) = self.repository.person_created_by(actor.as_str()).await?
+                && self.get_person(&id).await?.is_some()
+            {
+                person_id = Some(id);
+            }
+        }
+        Ok(Some((proposal.status, person_id)))
+    }
+
     pub async fn accept_proposal(&self, id: &str, approver: &Actor) -> AppResult<()> {
         let proposal =
             self.proposals

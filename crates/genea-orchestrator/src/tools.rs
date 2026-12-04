@@ -17,7 +17,7 @@ use genea_domain::{
     ParticipantRole, PersonId, PersonName, Place, RelationshipKind, RelationshipParticipant,
     RelationshipRole, Sex, SiblingKind, SourceKind, SpousalKind, SubjectRef,
 };
-use genea_storage_api::Proposal;
+use genea_storage_api::{Proposal, ProposalStatus};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -440,7 +440,7 @@ async fn person_search(context: &ToolContext<'_>, arguments: &Value) -> ToolResu
 }
 
 async fn person_get(context: &ToolContext<'_>, arguments: &Value) -> ToolResult<ToolOutcome> {
-    let id = person_id_arg("person.get", arguments, "person_id")?;
+    let id = person_id_arg(context, "person.get", arguments, "person_id").await?;
     let detail = context.application.person_detail(&id).await?;
     let summary = format!(
         "{} : {} événement(s), {} relation(s), {} assertion(s), {} média(s).",
@@ -491,15 +491,12 @@ async fn relationship_create(
     arguments: &Value,
 ) -> ToolResult<ToolOutcome> {
     let kind = required_str("relationship.create", arguments, "kind")?;
-    let person_a = person_id_arg("relationship.create", arguments, "person_a")?;
-    let person_b = person_id_arg("relationship.create", arguments, "person_b")?;
+    let person_a = person_id_arg(context, "relationship.create", arguments, "person_a").await?;
+    let person_b = person_id_arg(context, "relationship.create", arguments, "person_b").await?;
     let detail = optional_str(arguments, "detail")?;
     let notes = optional_str(arguments, "notes")?;
     let start_date = optional_date(arguments, "start_date")?;
     let end_date = optional_date(arguments, "end_date")?;
-
-    context.application.require_person(&person_a).await?;
-    context.application.require_person(&person_b).await?;
 
     let (relationship_kind, role_a, role_b) = match kind.trim().to_lowercase().as_str() {
         "parent_child" | "parent-child" | "filiation" => (
@@ -571,8 +568,7 @@ async fn event_create(context: &ToolContext<'_>, arguments: &Value) -> ToolResul
         }
         let mut participants = Vec::with_capacity(items.len());
         for item in items {
-            let person_id = required_str("event.create", item, "person_id")?;
-            let id = PersonId::new(person_id)?;
+            let id = person_id_arg(context, "event.create", item, "person_id").await?;
             let role = match item.get("role").and_then(Value::as_str) {
                 Some(role) => ParticipantRole::parse_user(role)?,
                 None => ParticipantRole::Subject,
@@ -604,17 +600,11 @@ async fn event_create(context: &ToolContext<'_>, arguments: &Value) -> ToolResul
             } else {
                 ParticipantRole::Subject
             };
-            participants.push(EventParticipant::new(PersonId::new(raw)?, role));
+            let id = resolve_person_reference(context, PersonId::new(raw)?).await?;
+            participants.push(EventParticipant::new(id, role));
         }
         participants
     };
-
-    for participant in &participants {
-        context
-            .application
-            .require_person(&participant.person_id)
-            .await?;
-    }
 
     let command = NewEvent {
         kind,
@@ -660,7 +650,10 @@ async fn source_attach(context: &ToolContext<'_>, arguments: &Value) -> ToolResu
         genea_domain::SourceId::new(required_str("source.attach", arguments, "source_id")?)?;
     let subject_kind = required_str("source.attach", arguments, "subject_kind")?;
     let subject_id = required_str("source.attach", arguments, "subject_id")?;
-    let subject = SubjectRef::from_parts(&subject_kind, &subject_id)?;
+    let subject = match SubjectRef::from_parts(&subject_kind, &subject_id)? {
+        SubjectRef::Person(id) => SubjectRef::Person(resolve_person_reference(context, id).await?),
+        subject => subject,
+    };
     let proposition = required_str("source.attach", arguments, "proposition")?;
     let status = match optional_str(arguments, "status")? {
         Some(value) => AssertionStatus::parse_user(&value)?,
@@ -788,7 +781,7 @@ async fn resolve_person(
     tool: &str,
 ) -> ToolResult<PersonId> {
     if let Some(raw) = optional_str(arguments, "person_id")? {
-        return Ok(PersonId::new(raw)?);
+        return resolve_person_reference(context, PersonId::new(raw)?).await;
     }
     if let Some(name) = optional_str(arguments, "name")? {
         if name.trim().is_empty() {
@@ -809,9 +802,47 @@ async fn resolve_person(
     ))
 }
 
-fn person_id_arg(tool: &str, arguments: &Value, field: &str) -> ToolResult<PersonId> {
+async fn person_id_arg(
+    context: &ToolContext<'_>,
+    tool: &str,
+    arguments: &Value,
+    field: &str,
+) -> ToolResult<PersonId> {
     let raw = required_str(tool, arguments, field)?;
-    Ok(PersonId::new(raw)?)
+    resolve_person_reference(context, PersonId::new(raw)?).await
+}
+
+async fn resolve_person_reference(context: &ToolContext<'_>, id: PersonId) -> ToolResult<PersonId> {
+    if context.application.get_person(&id).await?.is_some() {
+        return Ok(id);
+    }
+
+    if let Some(conversation) = context.conversation_id
+        && let Some((status, person)) = context
+            .application
+            .conversation_person_proposal(conversation, id.as_str())
+            .await?
+    {
+        if let Some(person) = person {
+            return Ok(person);
+        }
+        let explanation = match status {
+            ProposalStatus::Pending => {
+                "la proposition de création attend le bouton Accepter de Genea. Demande à l’utilisateur de l’accepter, puis reprends au prochain message"
+            }
+            ProposalStatus::Accepted => {
+                "la proposition a été acceptée, mais aucune fiche active unique n’a pu être rattachée. Recherche la personne avec person.search avant de poursuivre"
+            }
+            ProposalStatus::Rejected | ProposalStatus::Failed => {
+                "la proposition de création n’a pas abouti. Recherche la personne avec person.search avant de poursuivre"
+            }
+        };
+        return Err(ToolError::NotFound(format!("{id} : {explanation}")));
+    }
+
+    Err(ToolError::NotFound(format!(
+        "aucune personne active avec l’identifiant {id}. Recherche son nom avec person.search et utilise l’identifiant de la fiche trouvée"
+    )))
 }
 
 fn required_str(tool: &str, arguments: &Value, field: &str) -> ToolResult<String> {

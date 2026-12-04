@@ -926,6 +926,31 @@ impl GenealogyRepository for SqliteStore {
         .await
     }
 
+    async fn person_created_by(&self, actor: &str) -> Result<Option<genea_domain::PersonId>> {
+        let actor = actor.to_owned();
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT DISTINCT entity_id FROM audit_log
+                     WHERE actor = ?1 AND entity_kind = 'person' AND action = 'person.create'
+                     LIMIT 2",
+                )
+                .map_err(convert::db_error)?;
+            let mut rows = statement.query(params![actor]).map_err(convert::db_error)?;
+            let Some(row) = rows.next().map_err(convert::db_error)? else {
+                return Ok(None);
+            };
+            let id: String = row.get(0).map_err(convert::db_error)?;
+            if rows.next().map_err(convert::db_error)?.is_some() {
+                return Ok(None);
+            }
+            genea_domain::PersonId::new(id)
+                .map(Some)
+                .map_err(|error| genea_storage_api::StorageError::invalid(error.to_string()))
+        })
+        .await
+    }
+
     async fn stats(&self) -> Result<StoreStats> {
         self.call(|connection| {
             let mut stats = StoreStats {

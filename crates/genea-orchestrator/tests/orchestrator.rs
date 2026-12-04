@@ -362,6 +362,116 @@ async fn direct_tool_invocation_returns_structured_data_and_errors() {
 }
 
 #[tokio::test]
+async fn accepted_person_proposal_can_be_used_for_a_birth_in_the_same_conversation() {
+    let harness = harness().await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut capabilities = FakeProvider::new().capabilities().clone();
+    capabilities.streaming = false;
+    let assistant = Orchestrator::new(
+        harness.application.clone(),
+        Arc::new(RecordingFake {
+            provider: FakeProvider::new(),
+            capabilities,
+            requests: requests.clone(),
+        }),
+    );
+    let first = assistant
+        .chat(None, "crée une personne Camille Exemple")
+        .await
+        .expect("person proposal");
+    let conversation = Some(first.conversation_id.as_str());
+    let proposal_id = &first.proposals[0].id;
+    let birth = serde_json::json!({
+        "kind": "naissance",
+        "date": "1890-04-03",
+        "participants": [{"person_id": proposal_id, "role": "sujet"}]
+    });
+
+    assistant
+        .chat(conversation, "Je confirme")
+        .await
+        .expect("plain chat");
+    let pending = assistant
+        .invoke_tool("event.create", birth.clone(), conversation)
+        .await
+        .expect_err("plain chat cannot approve the creation");
+    assert!(pending.to_string().contains("bouton Accepter"));
+    assert_eq!(harness.application.stats().await.expect("stats").people, 0);
+
+    harness
+        .application
+        .accept_proposal(proposal_id, &Actor::user())
+        .await
+        .expect("approval");
+    let person = harness
+        .application
+        .find_person_by_name("Camille Exemple")
+        .await
+        .expect("search")
+        .expect("created person");
+    assert_ne!(person.id.as_str(), proposal_id);
+    assistant
+        .chat(conversation, "La proposition est acceptée")
+        .await
+        .expect("continuation");
+    {
+        let recorded = requests.lock().expect("recorded model requests");
+        let contents: Vec<_> = recorded
+            .last()
+            .expect("follow-up")
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .filter_map(|message| serde_json::from_str::<serde_json::Value>(&message.content).ok())
+            .collect();
+        let refreshed = contents
+            .iter()
+            .find(|content| content["data"]["proposal_id"] == *proposal_id)
+            .expect("updated result of person.create");
+        assert_eq!(refreshed["data"]["status"], "accepted");
+        assert_eq!(refreshed["data"]["person_id"], person.id.as_str());
+    }
+
+    let cross_conversation = assistant
+        .invoke_tool(
+            "event.create",
+            birth.clone(),
+            Some("different-conversation"),
+        )
+        .await
+        .expect_err("proposal references are scoped to their conversation");
+    assert!(cross_conversation.to_string().contains("person.search"));
+    let event = assistant
+        .invoke_tool("event.create", birth, conversation)
+        .await
+        .expect("birth proposal")
+        .proposal
+        .expect("event proposal");
+    assert_eq!(harness.application.stats().await.expect("stats").events, 0);
+    harness
+        .application
+        .accept_proposal(&event.id, &Actor::user())
+        .await
+        .expect("birth approval");
+    let detail = harness
+        .application
+        .person_detail(&person.id)
+        .await
+        .expect("detail");
+    assert_eq!(detail.events.len(), 1);
+    assert_eq!(detail.events[0].event.kind, genea_domain::EventKind::Birth);
+    let tree = assistant
+        .invoke_tool(
+            "tree.render",
+            serde_json::json!({"person_id": proposal_id}),
+            conversation,
+        )
+        .await
+        .expect("tree for the created person");
+    assert_eq!(tree.data["root"]["id"], person.id.as_str());
+}
+
+#[tokio::test]
 async fn invoke_tool_creates_a_proposal_without_a_model() {
     let harness = harness().await;
     let outcome = harness

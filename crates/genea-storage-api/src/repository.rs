@@ -271,6 +271,8 @@ pub trait GenealogyRepository: Send + Sync {
 
     async fn recent_audit(&self, limit: u32) -> Result<Vec<AuditRecord>>;
     async fn audit_for(&self, kind: EntityKind, id: &str) -> Result<Vec<AuditRecord>>;
+    /// Returns the person ID only when the actor's creation audit identifies one person.
+    async fn person_created_by(&self, actor: &str) -> Result<Option<PersonId>>;
 
     async fn stats(&self) -> Result<StoreStats>;
 
