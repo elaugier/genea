@@ -31,7 +31,7 @@ use axum::{Json, Router};
 use futures::stream;
 use genea_application::{
     Actor, Application, ApplicationError, NewEvent, NewRelationship, PersonSummary, ProposalView,
-    ProposedMutation, StagedMedia, UpdateEvent, UpdateRelationship,
+    ProposedMutation, StagedMedia, UpdateEvent, UpdateRelationship, sniff_media_type,
 };
 use genea_domain::{
     EntityKind, EventId, EventKind, EventParticipant, GenealogicalDate, MediaId, MediaKind,
@@ -203,64 +203,65 @@ pub async fn serve_listener(router: Router, listener: TcpListener) -> Result<(),
 // -------------------------------------------------------------- middleware
 
 fn is_loopback_authority(authority: &str) -> bool {
-    let authority = authority.trim();
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        // IPv6 literal, optionally followed by :port.
+    let valid_port =
+        |port: &str| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit());
+    if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 literal: exactly `[::1]` or `[::1]:<digits>`.
         let Some((host, tail)) = rest.split_once(']') else {
             return false;
         };
-        if !tail.is_empty() && !tail.starts_with(':') {
-            return false;
-        }
-        format!("[{host}]")
-    } else {
-        authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, port)| {
-                if port.chars().all(|character| character.is_ascii_digit()) {
-                    host
-                } else {
-                    authority
-                }
-            })
-            .to_owned()
+        return host == "::1"
+            && (tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port));
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if valid_port(port) => host,
+        Some(_) => return false,
+        None => authority,
     };
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "[::1]"
-    )
+    // Any literal of 127.0.0.0/8 is loopback, like the addresses `serve` binds.
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
-async fn local_guard(request: Request, next: Next) -> Response {
-    let headers = request.headers();
+/// Returns the refusal message when a request does not come from this machine.
+/// Both headers fail closed: a value that cannot be read is a refusal.
+fn local_refusal(headers: &axum::http::HeaderMap) -> Option<&'static str> {
     let Some(host) = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
     else {
-        warn!("rejected request without a Host header");
-        return forbidden("en-tête Host manquant");
+        warn!("rejected request without a readable Host header");
+        return Some("en-tête Host manquant");
     };
     if !is_loopback_authority(host) {
         warn!(host, "rejected request with a non-loopback Host header");
-        return forbidden("hôte non local refusé");
+        return Some("hôte non local refusé");
     }
-    if let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    {
-        let authority = origin
-            .strip_prefix("http://")
-            .or_else(|| origin.strip_prefix("https://"));
-        match authority {
-            Some(authority) if is_loopback_authority(authority) => {}
-            _ => {
-                warn!(origin, "rejected request with a non-loopback Origin header");
-                return forbidden("origine non locale refusée");
-            }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let authority = origin.to_str().ok().and_then(|origin| {
+            let (scheme, authority) = origin.split_once("://")?;
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                .then_some(authority)
+        });
+        if !authority.is_some_and(is_loopback_authority) {
+            warn!(
+                ?origin,
+                "rejected request with a non-loopback Origin header"
+            );
+            return Some("origine non locale refusée");
         }
     }
+    None
+}
 
-    let mut response = next.run(request).await;
+async fn local_guard(request: Request, next: Next) -> Response {
+    let mut response = match local_refusal(request.headers()) {
+        Some(message) => forbidden(message),
+        None => next.run(request).await,
+    };
+    // Refusals carry the same security headers as regular responses.
     let response_headers = response.headers_mut();
     response_headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -340,11 +341,7 @@ async fn people(
     let application = &web.application;
     let request = PageRequest::new(query.limit.unwrap_or(100), query.offset.unwrap_or(0));
     let page = match query.q.as_deref().map(str::trim) {
-        Some(text) if !text.is_empty() => {
-            let mut page = application.search_people(text, request.limit).await?;
-            page.offset = request.offset;
-            page
-        }
+        Some(text) if !text.is_empty() => application.search_people_page(text, request).await?,
         _ => {
             application
                 .list_people(&PersonFilter::default(), request)
@@ -460,9 +457,8 @@ async fn conversations(
 ) -> Result<Json<Page<genea_storage_api::Conversation>>, ApiError> {
     let application = &web.application;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let mut page = application.list_conversations(limit).await?;
-    page.offset = query.offset.unwrap_or(0);
-    Ok(Json(page))
+    let request = PageRequest::new(limit, query.offset.unwrap_or(0));
+    Ok(Json(application.list_conversations_page(request).await?))
 }
 
 #[derive(Debug, Serialize)]
@@ -537,8 +533,17 @@ async fn media(
         .await?
         .ok_or_else(|| ApiError::not_found("média", id.as_str()))?;
     let bytes = application.media_store().get(&media.storage_key).await?;
-    let content_type = HeaderValue::from_str(&media.mime_type)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    // Only a type on the display allowlist, and confirmed by the bytes
+    // themselves, is rendered in the application origin. Everything else is a
+    // download of opaque bytes, whatever the stored metadata claims.
+    let inline = sniff_media_type(&bytes).filter(|sniffed| *sniffed == media.mime_type);
+    let (content_type, disposition) = match inline {
+        Some(sniffed) => (HeaderValue::from_static(sniffed), "inline"),
+        None => (
+            HeaderValue::from_static("application/octet-stream"),
+            "attachment",
+        ),
+    };
     let mut response = Response::new(bytes.into());
     response
         .headers_mut()
@@ -546,10 +551,10 @@ async fn media(
     response.headers_mut().insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_str(&format!(
-            "inline; filename=\"{}\"",
+            "{disposition}; filename=\"{}\"",
             media.file_name.replace(['"', '\\', '\r', '\n'], "_")
         ))
-        .unwrap_or_else(|_| HeaderValue::from_static("inline")),
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
     );
     Ok(response)
 }
@@ -690,22 +695,6 @@ struct MediaProposalQuery {
     caption: Option<String>,
 }
 
-fn sniffed_media_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        Some("image/png")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else if bytes.starts_with(b"%PDF-") {
-        Some("application/pdf")
-    } else {
-        None
-    }
-}
-
 fn media_kind_from_query(value: Option<&str>) -> Result<MediaKind, ApiError> {
     MediaKind::from_code(value.unwrap_or("photograph"))
         .map_err(|error| ApiError::bad_request(error.user_message()))
@@ -794,7 +783,7 @@ async fn propose_media(
             "le fichier média dépasse la limite de 32 Mio",
         ));
     }
-    let sniffed = sniffed_media_type(&bytes).ok_or_else(|| {
+    let sniffed = sniff_media_type(&bytes).ok_or_else(|| {
         ApiError::bad_request("type de média non pris en charge ou contenu illisible")
     })?;
     if sniffed != mime_type {
@@ -1063,16 +1052,51 @@ impl WebMutation {
     }
 }
 
+/// An update replaces every listed field of the stored row. A field left out
+/// of the request would therefore erase existing data, so each one must be
+/// present, `null` being the explicit way to clear it.
+fn require_explicit_update_fields(value: &Value) -> Result<(), ApiError> {
+    let fields: &[&str] = match value.get("type").and_then(Value::as_str) {
+        Some("update_event") => &["date", "place", "participants", "description"],
+        Some("update_relationship") => &["participants", "start_date", "end_date", "notes"],
+        _ => return Ok(()),
+    };
+    let changes = value
+        .pointer("/command/changes")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ApiError::bad_request("mutation invalide : champ `changes` manquant"))?;
+    match fields.iter().find(|field| !changes.contains_key(**field)) {
+        Some(missing) => Err(ApiError::bad_request(format!(
+            "mutation invalide : le champ `{missing}` doit être fourni explicitement \
+             (null pour l'effacer), sinon la modification supprimerait la valeur existante"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn parse_proposal_mutation(value: Value) -> Result<ProposedMutation, ApiError> {
+    require_explicit_update_fields(&value)?;
+    let relaxed_shape = matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("create_relationship" | "create_event" | "update_relationship" | "update_event")
+    );
     match serde_json::from_value::<ProposedMutation>(value.clone()) {
         Ok(mutation) => Ok(mutation),
         Err(strict_error) => match serde_json::from_value::<WebMutation>(value) {
             Ok(mutation) => mutation
                 .into_domain()
                 .map_err(|error| ApiError::bad_request(error.user_message())),
-            Err(_) => Err(ApiError::bad_request(format!(
-                "mutation invalide : {strict_error}"
-            ))),
+            Err(web_error) => {
+                // Report the error of the shape the client actually used.
+                let error = if relaxed_shape {
+                    web_error
+                } else {
+                    strict_error
+                };
+                Err(ApiError::bad_request(format!(
+                    "mutation invalide : {error}"
+                )))
+            }
         },
     }
 }
@@ -1096,8 +1120,22 @@ fn normalize_web_text(value: Option<String>) -> Option<String> {
 async fn accept_proposal(
     State(web): State<Arc<WebState>>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<ProposalView>, ApiError> {
-    web.application.accept_proposal(&id, &Actor::user()).await?;
+    #[derive(Default, Deserialize)]
+    struct Decision {
+        #[serde(default)]
+        confirmation: Option<String>,
+    }
+    let decision: Decision = if body.is_empty() {
+        Decision::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ApiError::bad_request(format!("décision invalide : {error}")))?
+    };
+    web.application
+        .accept_proposal_confirmed(&id, &Actor::user(), decision.confirmation.as_deref())
+        .await?;
     let view = web
         .application
         .proposal(&id)
@@ -1211,6 +1249,7 @@ mod tests {
             "[::1]",
             "[::1]:7777",
             "LOCALHOST:1234",
+            "127.0.0.2:7777",
         ] {
             assert!(is_loopback_authority(host), "{host} should be accepted");
         }
@@ -1227,6 +1266,14 @@ mod tests {
             "[2001:db8::1]:7777",
             "::1",
             "",
+            "[::1]:7777@evil.com",
+            "[::1]:abc",
+            "[::1]:",
+            "[::1]:7777:extra",
+            "localhost:",
+            "localhost:80a",
+            "127.0.0.1:7777 ",
+            "128.0.0.1",
         ] {
             assert!(!is_loopback_authority(host), "{host} should be rejected");
         }

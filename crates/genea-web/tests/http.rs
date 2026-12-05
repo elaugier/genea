@@ -120,7 +120,16 @@ async fn person_detail_tree_timeline_and_media_are_exposed() {
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
-        Some("text/plain")
+        Some("application/octet-stream"),
+        "a type outside the display allowlist is served as opaque bytes"
+    );
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("attachment")),
+        "a type outside the display allowlist must never render inline"
     );
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
@@ -150,6 +159,49 @@ async fn unknown_person_is_a_json_404() {
             .expect("error")
             .contains("introuvable")
     );
+}
+
+#[tokio::test]
+async fn origin_is_checked_fail_closed_and_refusals_keep_security_headers() {
+    let harness = harness().await;
+    let with_origin = |origin: &'static [u8]| {
+        Request::builder()
+            .uri("/api/stats")
+            .header(header::HOST, "127.0.0.1:7777")
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .expect("request")
+    };
+    for origin in [&b"http://127.0.0.1:7777"[..], b"HTTP://localhost:7777"] {
+        let response = router(Arc::clone(&harness.application))
+            .oneshot(with_origin(origin))
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::OK, "{origin:?}");
+    }
+    for origin in [
+        &b"http://127.0.0.1:7777\xff"[..],
+        b"null",
+        b"ftp://localhost",
+    ] {
+        let response = router(Arc::clone(&harness.application))
+            .oneshot(with_origin(origin))
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin:?}");
+        for name in [
+            header::CONTENT_SECURITY_POLICY,
+            header::X_CONTENT_TYPE_OPTIONS,
+            header::X_FRAME_OPTIONS,
+            header::REFERRER_POLICY,
+            header::CACHE_CONTROL,
+        ] {
+            assert!(
+                response.headers().contains_key(&name),
+                "a refusal must carry {name}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -373,7 +425,7 @@ async fn web_files_require_a_token_and_restore_media_in_a_new_tree() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(media_type, "text/plain");
+    assert_eq!(media_type, "application/octet-stream");
     let (status, _) =
         oneshot_json(&destination_router, file_request(preview, &token, &backup)).await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1302,6 +1354,31 @@ async fn web_can_propose_and_apply_confirmed_purge() {
         ),
     )
     .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the confirmation stored in the payload must not authorise the purge"
+    );
+    assert!(
+        harness
+            .application
+            .export()
+            .await
+            .expect("export")
+            .people
+            .iter()
+            .any(|candidate| candidate.id == person.id),
+        "an unconfirmed acceptance must leave the row in place"
+    );
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{proposal_id}/accept"),
+            Some(&token),
+            &serde_json::json!({"confirmation": "PURGER"}),
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         harness
@@ -1314,4 +1391,164 @@ async fn web_can_propose_and_apply_confirmed_purge() {
             .all(|candidate| candidate.id != person.id),
         "accepted purge must physically remove the row"
     );
+}
+
+#[tokio::test]
+async fn update_without_explicit_fields_is_rejected_and_leaves_the_event_intact() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let export = harness.application.export().await.expect("export");
+    let event = export
+        .events
+        .iter()
+        .find(|event| event.place.is_some() && !event.participants.is_empty())
+        .expect("event with place and participants")
+        .clone();
+    let pending_before = harness
+        .application
+        .list_proposals(Some(genea_storage_api::ProposalStatus::Pending))
+        .await
+        .expect("proposals")
+        .len();
+
+    for changes in [
+        serde_json::json!({"kind": event.kind, "date": "1900"}),
+        serde_json::json!({
+            "kind": event.kind,
+            "date": null,
+            "participants": event.participants,
+            "description": null
+        }),
+    ] {
+        let mutation = serde_json::json!({
+            "mutation": {
+                "type": "update_event",
+                "command": {
+                    "id": event.id,
+                    "expected_revision": event.revision,
+                    "changes": changes
+                }
+            }
+        });
+        let (status, body) =
+            oneshot_json(&app, post("/api/proposals", Some(&token), &mutation)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    assert_eq!(
+        harness
+            .application
+            .list_proposals(Some(genea_storage_api::ProposalStatus::Pending))
+            .await
+            .expect("proposals")
+            .len(),
+        pending_before,
+        "a rejected update must not leave a proposal behind"
+    );
+    let after = harness.application.export().await.expect("export");
+    assert_eq!(
+        after
+            .events
+            .iter()
+            .find(|candidate| candidate.id == event.id),
+        Some(&event)
+    );
+}
+
+#[tokio::test]
+async fn verified_media_types_are_served_inline() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let uri = format!(
+        "/api/media/propose?target_kind=person&target_id={}&kind=document_scan",
+        harness.root_id
+    );
+    let request = multipart_request(
+        &uri,
+        &token,
+        "acte.pdf",
+        "application/pdf",
+        b"%PDF-1.4\n%test\n",
+    );
+    let (status, view) = oneshot_json(&app, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    let id = view["proposal"]["id"].as_str().expect("proposal id");
+    let (status, _) = oneshot_json(
+        &app,
+        post(
+            &format!("/api/proposals/{id}/accept"),
+            Some(&token),
+            &serde_json::json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let media = harness
+        .application
+        .export()
+        .await
+        .expect("export")
+        .media
+        .into_iter()
+        .find(|media| media.media.file_name == "acte.pdf")
+        .expect("uploaded media");
+    let response = app
+        .clone()
+        .oneshot(get(&format!("/api/media/{}", media.media.id)))
+        .await
+        .expect("media response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).expect("type"),
+        "application/pdf"
+    );
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("inline"))
+    );
+}
+
+#[tokio::test]
+async fn people_search_applies_the_requested_offset() {
+    let harness = harness().await;
+    let (status, first) = json_response(&harness, "/api/people?q=verdier&limit=2").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, second) = json_response(&harness, "/api/people?q=verdier&limit=2&offset=2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(first["total"].as_u64().expect("total") > 2, "{first}");
+    assert_eq!(second["offset"], 2);
+    let ids = |page: &serde_json::Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["id"].as_str().expect("id").to_owned())
+            .collect()
+    };
+    assert!(!ids(&second).is_empty());
+    assert!(
+        ids(&second).iter().all(|id| !ids(&first).contains(id)),
+        "the second page must not repeat the first"
+    );
+}
+
+#[tokio::test]
+async fn media_route_accepts_bodies_above_the_generic_write_limit() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    let uri = format!(
+        "/api/media/propose?target_kind=person&target_id={}&kind=document_scan",
+        harness.root_id
+    );
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.resize(1024 * 1024, b' ');
+    let request = multipart_request(&uri, &token, "grand.pdf", "application/pdf", &pdf);
+    let (status, view) = oneshot_json(&app, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
 }

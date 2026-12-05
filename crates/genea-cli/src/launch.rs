@@ -20,11 +20,13 @@ pub async fn run(explicit: Option<&Path>, web: bool, no_browser: bool, demo: boo
 
     let path = match explicit {
         Some(path) => path.to_path_buf(),
-        None => data_directory()?.join("genea.toml"),
+        None => crate::config::default_config_path()
+            .context("dossier de données utilisateur introuvable ; indiquez --config")?,
     };
     let path = std::path::absolute(path)?;
     Config::ensure_file(&path)?;
     let config = Config::load(&path)?;
+    eprintln!("Configuration : {}", path.display());
     if web || no_browser {
         return run_web(path, config, no_browser).await;
     }
@@ -176,7 +178,6 @@ async fn run_web(path: PathBuf, config: Config, no_browser: bool) -> Result<()> 
 
     let url = format!("http://{home}");
     println!("Genea est ouvert à l’adresse {url}");
-    println!("Configuration : {}", path.display());
     println!("Gardez cette fenêtre ouverte pendant votre utilisation de Genea.");
     if !no_browser && let Err(error) = open_browser(&url) {
         eprintln!(
@@ -188,22 +189,6 @@ async fn run_web(path: PathBuf, config: Config, no_browser: bool) -> Result<()> 
         result = serve_listener(demo_router, demo_listener) => result.context("serveur de démonstration"),
         result = tokio::signal::ctrl_c() => result.context("arrêt de Genea"),
     }
-}
-
-fn data_directory() -> Result<PathBuf> {
-    #[cfg(windows)]
-    let path = std::env::var_os("LOCALAPPDATA").map(|home| PathBuf::from(home).join("Genea"));
-    #[cfg(target_os = "macos")]
-    let path = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Application Support/Genea"));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let path = std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| Path::new(value).is_absolute())
-        .map(|home| PathBuf::from(home).join("genea"))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/genea"))
-        });
-    path.context("dossier de données utilisateur introuvable ; indiquez --config")
 }
 
 fn open_browser(url: &str) -> std::io::Result<()> {

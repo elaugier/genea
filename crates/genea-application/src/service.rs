@@ -22,8 +22,8 @@ use crate::actor::Actor;
 use crate::clock::{Clock, IdGenerator, SystemClock, UuidGenerator};
 use crate::commands::{
     ArchiveEntity, DeletePerson, NewAssertion, NewEvent, NewMedia, NewPerson, NewRelationship,
-    NewSource, ProposedMutation, PurgeEntity, RestoreEntity, StagedMedia, UpdateAssertion,
-    UpdateEvent, UpdateMedia, UpdatePerson, UpdateRelationship, UpdateSource,
+    NewSource, PURGE_CONFIRMATION, ProposedMutation, PurgeEntity, RestoreEntity, StagedMedia,
+    UpdateAssertion, UpdateEvent, UpdateMedia, UpdatePerson, UpdateRelationship, UpdateSource,
 };
 use crate::error::{AppResult, ApplicationError};
 use crate::gedcom::{ImportReport, ParsedGedcom};
@@ -356,9 +356,18 @@ impl Application {
     }
 
     pub async fn search_people(&self, query: &str, limit: u32) -> AppResult<Page<Person>> {
+        self.search_people_page(query, PageRequest::first(limit))
+            .await
+    }
+
+    pub async fn search_people_page(
+        &self,
+        query: &str,
+        page: PageRequest,
+    ) -> AppResult<Page<Person>> {
         Ok(self
             .repository
-            .list_people(&PersonFilter::text(query), PageRequest::first(limit))
+            .list_people(&PersonFilter::text(query), page)
             .await?)
     }
 
@@ -623,7 +632,7 @@ impl Application {
     /// confirmation word, the revision must match and every remaining reference
     /// — active or archived — must first be purged.
     pub async fn purge_entity(&self, command: PurgeEntity, actor: &Actor) -> AppResult<()> {
-        if command.confirmation.trim() != "PURGER" {
+        if command.confirmation.trim() != PURGE_CONFIRMATION {
             return Err(ApplicationError::InvalidInput(
                 "la purge définitive exige de saisir exactement PURGER".to_owned(),
             ));
@@ -2267,8 +2276,8 @@ impl Application {
     }
 
     /// Records metadata for bytes already staged in the media store. The hash
-    /// is verified again at acceptance time so a forged proposal cannot attach
-    /// unrelated bytes under a misleading name or type.
+    /// and the binary signature are verified again at acceptance time so a
+    /// forged proposal cannot attach unrelated bytes or a misleading type.
     pub async fn create_staged_media(
         &self,
         command: StagedMedia,
@@ -2289,6 +2298,12 @@ impl Application {
             return Err(ApplicationError::InvalidInput(
                 "le média mis en attente ne correspond plus au contenu proposé".to_owned(),
             ));
+        }
+        if sniff_media_type(&bytes) != Some(command.mime_type.as_str()) {
+            return Err(ApplicationError::InvalidInput(format!(
+                "le type déclaré ({}) ne correspond pas au contenu du média",
+                command.mime_type
+            )));
         }
         let now = self.clock.now();
         let media = Media::new(
@@ -2394,10 +2409,15 @@ impl Application {
     }
 
     pub async fn list_conversations(&self, limit: u32) -> AppResult<Page<Conversation>> {
-        Ok(self
-            .conversations
-            .list_conversations(PageRequest::first(limit))
-            .await?)
+        self.list_conversations_page(PageRequest::first(limit))
+            .await
+    }
+
+    pub async fn list_conversations_page(
+        &self,
+        page: PageRequest,
+    ) -> AppResult<Page<Conversation>> {
+        Ok(self.conversations.list_conversations(page).await?)
     }
 
     pub async fn get_conversation(&self, id: &str) -> AppResult<Option<Conversation>> {
@@ -2512,6 +2532,18 @@ impl Application {
     }
 
     pub async fn accept_proposal(&self, id: &str, approver: &Actor) -> AppResult<()> {
+        self.accept_proposal_confirmed(id, approver, None).await
+    }
+
+    /// Accepts a proposal. A purge proposal is applied only when the approver
+    /// supplies the confirmation word here: the word stored in the payload was
+    /// written by the proposer and proves nothing about the human decision.
+    pub async fn accept_proposal_confirmed(
+        &self,
+        id: &str,
+        approver: &Actor,
+        confirmation: Option<&str>,
+    ) -> AppResult<()> {
         let proposal =
             self.proposals
                 .get_proposal(id)
@@ -2523,14 +2555,23 @@ impl Application {
         if proposal.status != ProposalStatus::Pending {
             return Err(ApplicationError::ProposalNotPending(id.to_owned()));
         }
-        let mutation = Self::parse_proposal_mutation(&proposal)?;
+        let mut mutation = Self::parse_proposal_mutation(&proposal)?;
+        if let ProposedMutation::PurgeEntity(command) = &mut mutation {
+            if confirmation.map(str::trim) != Some(PURGE_CONFIRMATION) {
+                return Err(ApplicationError::InvalidInput(format!(
+                    "accepter une purge définitive exige de saisir exactement {PURGE_CONFIRMATION} au moment de l'acceptation"
+                )));
+            }
+            PURGE_CONFIRMATION.clone_into(&mut command.confirmation);
+        }
         let approval_actor = Actor::approval(&proposal.actor, &proposal.id);
-        let result = self.apply_mutation(mutation, &approval_actor).await;
-        let now = self.clock.now();
-        match result {
+        // Claim the proposal before touching any data: only one approver can
+        // win this transition, so the mutation is applied at most once.
+        self.transition_proposal(id, ProposalStatus::Pending, ProposalStatus::Applying)
+            .await?;
+        match self.apply_mutation(mutation, &approval_actor).await {
             Ok(()) => {
-                self.proposals
-                    .set_proposal_status(id, ProposalStatus::Accepted, now)
+                self.transition_proposal(id, ProposalStatus::Applying, ProposalStatus::Accepted)
                     .await?;
                 self.record_audit(
                     approver,
@@ -2548,20 +2589,55 @@ impl Application {
                 Ok(())
             }
             Err(error) => {
-                self.proposals
-                    .set_proposal_status(id, ProposalStatus::Failed, now)
-                    .await?;
-                self.record_audit(
-                    approver,
-                    "proposal.fail",
-                    EntityKind::Proposal,
-                    id,
-                    serde_json::json!({"error": error.user_message()}),
-                )
-                .await?;
+                // A transient failure leaves the proposal decidable again; only a
+                // definitive one freezes it. The original error is always returned.
+                let (status, action) = if error.is_transient() {
+                    (ProposalStatus::Pending, "proposal.retryable")
+                } else {
+                    (ProposalStatus::Failed, "proposal.fail")
+                };
+                if let Err(status_error) = self
+                    .transition_proposal(id, ProposalStatus::Applying, status)
+                    .await
+                {
+                    warn!(proposal = id, error = %status_error, "proposal status not updated after a failed application");
+                } else if let Err(audit_error) = self
+                    .record_audit(
+                        approver,
+                        action,
+                        EntityKind::Proposal,
+                        id,
+                        serde_json::json!({"error": error.user_message()}),
+                    )
+                    .await
+                {
+                    warn!(proposal = id, error = %audit_error, "failed proposal application not audited");
+                }
+                self.ui.publish(UiEvent::DataChanged {
+                    kind: EntityKind::Proposal,
+                    id: id.to_owned(),
+                });
                 Err(error)
             }
         }
+    }
+
+    async fn transition_proposal(
+        &self,
+        id: &str,
+        expected: ProposalStatus,
+        status: ProposalStatus,
+    ) -> AppResult<()> {
+        self.proposals
+            .set_proposal_status(id, expected, status, self.clock.now())
+            .await
+            .map_err(|error| {
+                if error.is_conflict() {
+                    ApplicationError::ProposalNotPending(id.to_owned())
+                } else {
+                    error.into()
+                }
+            })
     }
 
     pub async fn reject_proposal(&self, id: &str, approver: &Actor) -> AppResult<()> {
@@ -2576,8 +2652,7 @@ impl Application {
         if proposal.status != ProposalStatus::Pending {
             return Err(ApplicationError::ProposalNotPending(id.to_owned()));
         }
-        self.proposals
-            .set_proposal_status(id, ProposalStatus::Rejected, self.clock.now())
+        self.transition_proposal(id, ProposalStatus::Pending, ProposalStatus::Rejected)
             .await?;
         self.record_audit(
             approver,
@@ -3118,4 +3193,23 @@ fn portable_export_too_large() -> ApplicationError {
     ApplicationError::InvalidInput(
         "la sauvegarde dépasse la limite de l’interface web ; utilisez l’export JSON de la CLI avec --include-media".to_owned(),
     )
+}
+
+/// Recognises, from its binary signature, a media type that may be staged by a
+/// proposal and displayed inline. Returns `None` for anything else.
+#[must_use]
+pub fn sniff_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"%PDF-") {
+        Some("application/pdf")
+    } else {
+        None
+    }
 }

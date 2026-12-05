@@ -178,13 +178,15 @@ for (const button of document.querySelectorAll(".nav-item")) {
 
 // ------------------------------------------------------------ workspace files
 
-const fileLimits = {};
+// Fallback values (the server's own limits) used until /api/workspace answers,
+// so the size check is never silently disabled.
+const fileLimits = { gedcom: 64 * 1048576, backup: 128 * 1048576 };
 
 async function loadWorkspace() {
   try {
     const data = await api("/api/workspace");
-    fileLimits.gedcom = data.gedcom_limit;
-    fileLimits.backup = data.backup_limit;
+    if (Number.isFinite(data.gedcom_limit)) fileLimits.gedcom = data.gedcom_limit;
+    if (Number.isFinite(data.backup_limit)) fileLimits.backup = data.backup_limit;
     if (data.workspace.kind === "companion") {
       document.body.classList.add("companion");
       $("#demo-banner").hidden = !data.workspace.demo;
@@ -421,6 +423,7 @@ async function loadPeople(query) {
         {
           class: `person-card${isActive ? " is-active" : ""}`,
           type: "button",
+          dataset: { id: person.id },
           onclick: () => loadPerson(person.id),
         },
         node("strong", { text: person.name }),
@@ -477,7 +480,7 @@ function resolvePersonInput(value, label) {
 async function loadPerson(id, { treeDepth = 3, section = null } = {}) {
   state.selected = id;
   for (const card of document.querySelectorAll(".person-card")) {
-    card.classList.toggle("is-active", card.textContent.includes(id));
+    card.classList.toggle("is-active", card.dataset.id === id);
   }
   const detail = $("#person-detail");
   detail.replaceChildren(node("p", { class: "empty" }, "Chargement de la fiche…"));
@@ -1079,23 +1082,17 @@ function renderPerson(detail, tree) {
   container.replaceChildren(...fragments);
 }
 
-function eventLabel(kind) {
+function kindLabel(kind, fallback) {
   if (typeof kind === "string") return kind;
   if (kind && typeof kind === "object") {
-    const [name, payload] = Object.entries(kind)[0] || ["événement", null];
+    const [name, payload] = Object.entries(kind)[0] || [fallback, null];
     return payload && payload !== name ? `${name} (${payload})` : name;
   }
-  return "événement";
+  return fallback;
 }
 
-function relationshipLabel(kind) {
-  if (typeof kind === "string") return kind;
-  if (kind && typeof kind === "object") {
-    const [name, payload] = Object.entries(kind)[0] || ["relation", null];
-    return payload && payload !== name ? `${name} (${payload})` : name;
-  }
-  return "relation";
-}
+const eventLabel = (kind) => kindLabel(kind, "événement");
+const relationshipLabel = (kind) => kindLabel(kind, "relation");
 
 // ---------------------------------------------------------------------- tree
 
@@ -1332,19 +1329,6 @@ async function proposeArchive(kind, id, revision, label) {
 
 async function proposePurge(entry) {
   const label = entry.title || entry.id;
-  const confirmation = window.prompt(
-    `Purge définitive de « ${label} ».
-
-` +
-      "Cette action efface physiquement la ligne de la base actuelle et ne peut pas être annulée. " +
-      "Les sauvegardes antérieures ne sont pas modifiées.\n\n" +
-      "Saisissez exactement PURGER pour créer la proposition :"
-  );
-  if (confirmation === null) return;
-  if (confirmation.trim() !== "PURGER") {
-    window.alert("Purge annulée : il faut saisir exactement PURGER.");
-    return;
-  }
   const purged = await proposeMutation(
     {
       type: "purge_entity",
@@ -1352,11 +1336,10 @@ async function proposePurge(entry) {
         kind: entry.kind,
         id: entry.id,
         expected_revision: entry.revision,
-        confirmation: "PURGER",
       },
     },
     `Purge définitive de « ${label} » demandée depuis la corbeille.`,
-    "Purge proposée ; acceptez-la dans l’onglet Propositions."
+    "Purge proposée ; confirmez-la en saisissant PURGER dans l’onglet Propositions."
   );
   if (purged) switchView("proposals");
 }
@@ -1435,6 +1418,7 @@ const mutationLabels = {
   create_event: "création d’événement",
   create_source: "création de source",
   create_assertion: "création d’assertion",
+  create_media: "ajout de média",
   update_person: "modification de personne",
   update_event: "modification d’événement",
   update_relationship: "modification de relation",
@@ -1499,15 +1483,35 @@ function proposalActions(view, onDecided) {
   const actions = node("div", { class: "proposal-actions" });
   const accept = node("button", { class: "btn btn-accept", type: "button", text: "Accepter" });
   const reject = node("button", { class: "btn btn-reject", type: "button", text: "Rejeter" });
-  accept.addEventListener("click", () => decideProposal(id, "accept", onDecided));
+  accept.addEventListener("click", () => {
+    let confirmation;
+    if (view.mutation && view.mutation.type === "purge_entity") {
+      confirmation = window.prompt(
+        `${view.proposal.title}.\n\n` +
+          "Cette action efface physiquement la ligne de la base actuelle et ne peut pas être annulée. " +
+          "Les sauvegardes antérieures ne sont pas modifiées.\n\n" +
+          "Saisissez exactement PURGER pour appliquer la purge :"
+      );
+      if (confirmation === null) return;
+      if (confirmation.trim() !== "PURGER") {
+        window.alert("Purge annulée : il faut saisir exactement PURGER.");
+        return;
+      }
+    }
+    decideProposal(id, "accept", onDecided, confirmation);
+  });
   reject.addEventListener("click", () => decideProposal(id, "reject", onDecided));
   actions.append(accept, reject);
   return actions;
 }
 
-async function decideProposal(id, decision, onDecided) {
+async function decideProposal(id, decision, onDecided, confirmation) {
   try {
-    await apiSend(`/api/proposals/${encodeURIComponent(id)}/${decision}`, "POST");
+    await apiSend(
+      `/api/proposals/${encodeURIComponent(id)}/${decision}`,
+      "POST",
+      confirmation === undefined ? undefined : { confirmation: confirmation.trim() }
+    );
     notify(
       decision === "accept"
         ? "Proposition acceptée : la mutation est appliquée."
@@ -2145,6 +2149,11 @@ function setLive(stateName, label) {
   element.textContent = label;
 }
 
+// Reconnection backs off exponentially and gives up after repeated failures,
+// instead of hammering a server that is stopped or refuses the handshake.
+const EVENTS_MAX_ATTEMPTS = 8;
+let eventsFailures = 0;
+
 function connectEvents() {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   let socket;
@@ -2157,7 +2166,10 @@ function connectEvents() {
   state.socket = socket;
   setLive("connecting", "Connexion…");
 
-  socket.addEventListener("open", () => setLive("online", "Synchronisé"));
+  socket.addEventListener("open", () => {
+    eventsFailures = 0;
+    setLive("online", "Synchronisé");
+  });
   socket.addEventListener("message", (event) => {
     let payload;
     try {
@@ -2171,9 +2183,14 @@ function connectEvents() {
     }
   });
   socket.addEventListener("close", () => {
-    setLive("offline", "Hors ligne");
     state.socket = null;
-    setTimeout(connectEvents, 3000);
+    eventsFailures += 1;
+    if (eventsFailures >= EVENTS_MAX_ATTEMPTS) {
+      setLive("offline", "Temps réel arrêté : rechargez la page");
+      return;
+    }
+    setLive("offline", "Hors ligne");
+    setTimeout(connectEvents, Math.min(60000, 1500 * 2 ** eventsFailures));
   });
   socket.addEventListener("error", () => setLive("offline", "Hors ligne"));
 }

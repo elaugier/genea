@@ -14,6 +14,26 @@ versions sémantiques une fois publié.
 - Chiffrement applicatif différé ; recommandation documentée de BitLocker/FileVault/LUKS.
 - Documentation utilisateur destinée à être versionnée puis publiée via GitHub Pages.
 
+### Corrigé (revue de code, lots 0 et 1)
+
+- Propositions : la décision est un compare-and-set (`pending → applying → accepted/failed`) pris **avant** la mutation ; deux approbations concurrentes n'appliquent plus deux fois la même mutation, une erreur transitoire remet la proposition en attente et l'erreur d'origine n'est plus masquée.
+- Purge : le mot `PURGER` contenu dans une proposition n'est plus pris en compte ; il doit être saisi à l'acceptation (navigateur, `/accepter <id> PURGER`, `genea proposal accept <id> --confirmation PURGER`).
+- Web : une mise à jour d'événement ou de relation qui omet un champ est refusée (400) au lieu d'effacer la valeur existante ; `null` reste la façon explicite d'effacer.
+- Médias : seuls JPEG, PNG, GIF, WebP et PDF confirmés par leur signature sont servis `inline` ; tout le reste est servi en `attachment`. Le type d'un média proposé est confronté aux octets à l'acceptation.
+- Garde web : `Origin` illisible refusé, schéma insensible à la casse, autorités strictes, toute adresse `127.0.0.0/8` reconnue, en-têtes de sécurité présents aussi sur les `403`.
+- IA : les redirections HTTP du fournisseur ne sont plus suivies ; une erreur de flux suivie d'une complétion est une erreur, plus de réponse « Aucune réponse générée. » fabriquée ; l'historique envoyé au modèle commence sur un tour utilisateur et écarte les échanges d'outils incomplets.
+- Extensions : environnement vidé puis réduit à une liste blanche (les clés d'API ne sont plus héritées) ; le point d'entrée n'est plus cherché dans `PATH`.
+- GEDCOM : `@@` est dé-échappé à l'import, les sauts de ligne ne peuvent plus forger d'enregistrement à l'export, `CONT` est un saut de ligne et `CONC` une concaténation brute ; les couples sont dédupliqués quel que soit l'ordre des conjoints.
+- Domaine : validation unique des dates (bornes, forme d'intervalle, ordre), appliquée aussi à la désérialisation ; identifiants revalidés à la désérialisation ; libellés d'une seule ligne ; `other:` n'est retiré qu'une fois ; « féminin » reconnu.
+- CLI : `launch` et les autres sous-commandes partagent le même fichier de configuration par défaut (`./genea.toml` s'il existe, sinon celui du dossier de données utilisateur) et le chemin chargé est affiché.
+- TUI : le terminal est restauré sur erreur et sur panique.
+- Web : `offset` réellement appliqué à la recherche de personnes et aux conversations ; libellé `create_media` ; reconnexion WebSocket avec temporisation croissante ; limites de taille de repli côté client.
+
+### Modifié
+
+- **Identifiants GEDCOM dérivés** : `gedcom-<xref>-<BALISE>-<n>`, `gedcom-r-<personne>-<personne>-<nature>` et `gedcom-a-<sujet>-<source>` remplacent `gedcom-e<n>`/`gedcom-r<n>`/`gedcom-a<n>`. Une base importée avec l'ancien schéma ne reconnaît pas les nouveaux identifiants : y réimporter le même fichier avec `--skip-existing` recréerait événements, relations et citations.
+- Nouveau statut de proposition `applying` (transitoire).
+
 ### Ajouté
 
 - Édition proposée puis confirmée pour personnes, événements, relations, sources, assertions et métadonnées de médias, avec révisions optimistes.

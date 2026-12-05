@@ -94,6 +94,10 @@ impl OpenAiCompatibleProvider {
         let endpoint = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.timeout_secs.max(1)))
+            // The loopback / `allow_remote_data` decision is made on the
+            // configured URL only: following a redirect would send the
+            // conversation (and the API key) to a host that was never checked.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| AiError::Transport(error.to_string()))?;
         Ok(Self {

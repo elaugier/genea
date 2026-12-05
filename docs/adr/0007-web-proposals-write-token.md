@@ -22,9 +22,19 @@ Le navigateur peut **proposer** et **décider**, jamais appliquer :
 - `POST /api/proposals` enregistre une proposition (actor `web:browser`) ;
 - `POST /api/proposals/{id}/accept` et `.../reject` tranchent une proposition
   en attente, avec l'actor humain de l'approbation ;
-- aucune route n'applique une mutation directement : l'acceptation déclenche
-  le même circuit applicatif que la TUI (`Application::accept_proposal`), avec
-  confirmation humaine explicite et audit complet.
+- aucune route d'édition n'applique une mutation directement : l'acceptation
+  déclenche le même circuit applicatif que la TUI
+  (`Application::accept_proposal`), avec confirmation humaine explicite et
+  audit complet ;
+- **exception assumée** : les imports de fichiers
+  (`POST /api/files/gedcom/apply` et `POST /api/files/backup/apply`) écrivent
+  directement, hors circuit de propositions. Ils sont déclenchés par
+  l'utilisateur en deux étapes (aperçu sans écriture, puis confirmation),
+  exigent le jeton d'écriture et sont audités avec l'acteur technique de
+  l'import ; ils ne produisent ni proposition ni décision rejetable. Une
+  sauvegarde préalable reste le moyen de revenir en arrière ;
+- l'acceptation d'une proposition de purge définitive exige en plus le mot
+  `PURGER`, transmis avec la décision et jamais lu dans la proposition.
 
 L'accès reste régi par ADR 0006 (adresses loopback uniquement, `Host` et
 `Origin` vérifiés, CSP, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`,

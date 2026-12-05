@@ -163,7 +163,7 @@ impl Orchestrator {
             .conversation_messages(&conversation.id)
             .await?;
         let mut messages = vec![ChatMessage::system(SYSTEM_PROMPT)];
-        for message in &history[history.len().saturating_sub(MAX_HISTORY_MESSAGES)..] {
+        for message in context_window(&history) {
             let mut context_message = to_chat_message(message);
             if message.role == MessageRole::Tool
                 && let Some(content) = self.refresh_person_proposal(message).await?
@@ -200,10 +200,17 @@ impl Orchestrator {
 
             if response.message.tool_calls.is_empty() || !self.provider.capabilities().tool_calling
             {
-                let reply = if response.message.content.trim().is_empty() {
-                    "Aucune réponse générée.".to_owned()
-                } else {
+                let reply = if !response.message.content.trim().is_empty() {
                     response.message.content
+                } else if traces.is_empty() {
+                    // Nothing was said and nothing was done: this is a model
+                    // failure, not an answer to store in the conversation.
+                    return Err(AiError::Provider(
+                        "le modèle n'a renvoyé ni texte ni appel d'outil".to_owned(),
+                    )
+                    .into());
+                } else {
+                    "Aucune réponse générée.".to_owned()
                 };
                 self.persist(
                     &conversation.id,
@@ -229,31 +236,40 @@ impl Orchestrator {
             }
 
             let calls = response.message.tool_calls.clone();
-            self.persist(
-                &conversation.id,
-                MessageRole::Assistant,
-                response.message.content.clone(),
-                serde_json::to_value(&calls)?,
-                None,
-            )
-            .await?;
+            let assistant_content = response.message.content.clone();
             messages.push(response.message);
 
-            for call in calls {
-                let (content, trace, proposal) = self.execute_call(&conversation.id, &call).await;
+            // Run every call first, then store the assistant message and its
+            // results back to back: an interruption during a tool leaves no
+            // `tool_calls` message without results in the history. A remaining
+            // partial write is repaired by `context_window` on the next turn.
+            let mut results = Vec::with_capacity(calls.len());
+            for call in &calls {
+                let (content, trace, proposal) = self.execute_call(&conversation.id, call).await;
                 if let Some(proposal) = proposal {
                     proposals.push(proposal);
                 }
                 traces.push(trace);
+                results.push(content.to_string());
+            }
+            self.persist(
+                &conversation.id,
+                MessageRole::Assistant,
+                assistant_content,
+                serde_json::to_value(&calls)?,
+                None,
+            )
+            .await?;
+            for (call, content) in calls.into_iter().zip(results) {
                 self.persist(
                     &conversation.id,
                     MessageRole::Tool,
-                    content.to_string(),
+                    content.clone(),
                     Value::Null,
                     Some(call.id.clone()),
                 )
                 .await?;
-                messages.push(ChatMessage::tool_result(call.id, content.to_string()));
+                messages.push(ChatMessage::tool_result(call.id, content));
             }
         }
 
@@ -325,6 +341,11 @@ impl Orchestrator {
                 }
                 StreamEvent::ToolCall { call } => buffered_calls.push(call),
                 StreamEvent::Completed { mut response } => {
+                    // An error reported before completion (e.g. unparsable
+                    // tool-call arguments) makes the whole turn a failure.
+                    if let Some(message) = error {
+                        return Err(AiError::Provider(message));
+                    }
                     if response.message.tool_calls.is_empty() && !buffered_calls.is_empty() {
                         response.message.tool_calls = buffered_calls;
                     }
@@ -421,7 +442,7 @@ impl Orchestrator {
             (ProposalStatus::Accepted, None) => {
                 "La proposition a été acceptée. Recherche la personne avec person.search pour retrouver une fiche active."
             }
-            (ProposalStatus::Pending, _) => {
+            (ProposalStatus::Pending | ProposalStatus::Applying, _) => {
                 "La proposition attend une acceptation dans Genea. La fiche n’est pas encore disponible."
             }
             (ProposalStatus::Rejected | ProposalStatus::Failed, _) => {
@@ -487,6 +508,64 @@ fn accumulate(total: &mut Usage, usage: Usage) {
     total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
 }
 
+fn stored_tool_calls(message: &Message) -> Vec<ToolCall> {
+    if message.tool_calls.is_null() {
+        Vec::new()
+    } else {
+        serde_json::from_value(message.tool_calls.clone()).unwrap_or_default()
+    }
+}
+
+/// Selects the part of the history sent to the model.
+///
+/// Providers reject a `tool` message without its preceding `tool_calls`
+/// message, and a `tool_calls` message without all its results. The window
+/// therefore starts on a user message (a turn boundary), and any incomplete
+/// tool exchange inside it — left by an interrupted turn — is dropped.
+fn context_window(history: &[Message]) -> Vec<&Message> {
+    let mut start = history.len().saturating_sub(MAX_HISTORY_MESSAGES);
+    while start < history.len() && history[start].role != MessageRole::User {
+        start += 1;
+    }
+    let window = &history[start..];
+    let mut kept = Vec::with_capacity(window.len());
+    let mut index = 0;
+    while index < window.len() {
+        let message = &window[index];
+        index += 1;
+        match message.role {
+            // A result whose request is not right before it is an orphan.
+            MessageRole::Tool => {}
+            MessageRole::Assistant if !message.tool_calls.is_null() => {
+                let calls = stored_tool_calls(message);
+                let first_result = index;
+                while index < window.len() && window[index].role == MessageRole::Tool {
+                    index += 1;
+                }
+                let results = &window[first_result..index];
+                let complete = !calls.is_empty()
+                    && calls.iter().all(|call| {
+                        results
+                            .iter()
+                            .any(|result| result.tool_call_id.as_deref() == Some(call.id.as_str()))
+                    });
+                if complete {
+                    kept.push(message);
+                    kept.extend(results.iter().filter(|result| {
+                        calls
+                            .iter()
+                            .any(|call| result.tool_call_id.as_deref() == Some(call.id.as_str()))
+                    }));
+                } else if calls.is_empty() && !message.content.trim().is_empty() {
+                    kept.push(message);
+                }
+            }
+            _ => kept.push(message),
+        }
+    }
+    kept
+}
+
 fn to_chat_message(message: &Message) -> ChatMessage {
     let role = match message.role {
         MessageRole::System => Role::System,
@@ -494,11 +573,7 @@ fn to_chat_message(message: &Message) -> ChatMessage {
         MessageRole::Assistant => Role::Assistant,
         MessageRole::Tool => Role::Tool,
     };
-    let tool_calls = if message.tool_calls.is_null() {
-        Vec::new()
-    } else {
-        serde_json::from_value::<Vec<ToolCall>>(message.tool_calls.clone()).unwrap_or_default()
-    };
+    let tool_calls = stored_tool_calls(message);
     ChatMessage {
         role,
         content: message.content.clone(),
@@ -524,4 +599,103 @@ fn conversation_title(text: &str) -> String {
 /// Convenience for interfaces: report provider health without panicking.
 pub async fn provider_health(provider: &dyn ModelProvider) -> AiResult<()> {
     provider.health_check().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(role: MessageRole, calls: &[&str], result_of: Option<&str>) -> Message {
+        let tool_calls = if calls.is_empty() {
+            Value::Null
+        } else {
+            serde_json::to_value(
+                calls
+                    .iter()
+                    .map(|id| ToolCall {
+                        id: (*id).to_owned(),
+                        name: "person.search".to_owned(),
+                        arguments: Value::Null,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .expect("calls")
+        };
+        Message {
+            id: "m".to_owned(),
+            conversation_id: "c".to_owned(),
+            role,
+            content: "texte".to_owned(),
+            tool_calls,
+            tool_call_id: result_of.map(str::to_owned),
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Every `tool` message directly follows the `tool_calls` message that
+    /// requested it, and every request has all its results.
+    fn assert_valid(window: &[&Message]) {
+        assert!(
+            window
+                .first()
+                .is_none_or(|first| first.role == MessageRole::User)
+        );
+        let mut expected: Vec<String> = Vec::new();
+        for message in window {
+            if message.role == MessageRole::Tool {
+                let id = message.tool_call_id.clone().expect("result id");
+                let position = expected
+                    .iter()
+                    .position(|candidate| *candidate == id)
+                    .expect("a tool result must answer the preceding tool_calls");
+                expected.remove(position);
+            } else {
+                assert!(expected.is_empty(), "missing tool results: {expected:?}");
+                expected = stored_tool_calls(message)
+                    .into_iter()
+                    .map(|call| call.id)
+                    .collect();
+            }
+        }
+        assert!(expected.is_empty(), "missing tool results: {expected:?}");
+    }
+
+    #[test]
+    fn a_long_history_with_tools_is_cut_on_a_turn_boundary() {
+        // 15 turns of user / assistant+call / tool: 45 messages, so the
+        // arithmetic cut at 40 would fall on a `tool` message.
+        let mut history = Vec::new();
+        for turn in 0..15 {
+            let id = format!("call-{turn}");
+            history.push(message(MessageRole::User, &[], None));
+            history.push(message(MessageRole::Assistant, &[&id], None));
+            history.push(message(MessageRole::Tool, &[], Some(&id)));
+        }
+        assert_eq!(
+            history[history.len() - MAX_HISTORY_MESSAGES].role,
+            MessageRole::Tool
+        );
+        let window = context_window(&history);
+        assert_eq!(window.len(), 39);
+        assert_valid(&window);
+    }
+
+    #[test]
+    fn an_interrupted_tool_exchange_is_dropped_from_the_context() {
+        let history = vec![
+            message(MessageRole::User, &[], None),
+            // Two calls requested, only one result stored before the crash.
+            message(MessageRole::Assistant, &["a", "b"], None),
+            message(MessageRole::Tool, &[], Some("a")),
+            message(MessageRole::User, &[], None),
+            message(MessageRole::Assistant, &["c"], None),
+            message(MessageRole::Tool, &[], Some("c")),
+            // A result without any request.
+            message(MessageRole::Tool, &[], Some("zzz")),
+            message(MessageRole::Assistant, &[], None),
+        ];
+        let window = context_window(&history);
+        assert_valid(&window);
+        assert_eq!(window.len(), 5);
+    }
 }

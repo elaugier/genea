@@ -1191,3 +1191,188 @@ async fn purging_a_target_removes_media_links_without_deleting_the_media() {
         "bytes must survive because the media row itself was not purged"
     );
 }
+
+#[tokio::test]
+async fn concurrent_acceptances_apply_the_mutation_exactly_once() {
+    let harness = harness().await;
+    let proposal = harness
+        .application
+        .propose(
+            ProposedMutation::CreatePerson(NewPerson::simple("Unique Test").expect("name")),
+            None,
+            "Deux approbations simultanées.",
+            &Actor::new("user"),
+        )
+        .await
+        .expect("propose");
+    let actor = Actor::user();
+    let (first, second) = tokio::join!(
+        harness.application.accept_proposal(&proposal.id, &actor),
+        harness.application.accept_proposal(&proposal.id, &actor),
+    );
+    assert_eq!(
+        u8::from(first.is_ok()) + u8::from(second.is_ok()),
+        1,
+        "exactly one approval may win: {first:?} / {second:?}"
+    );
+    assert!(matches!(
+        first.and(second),
+        Err(genea_application::ApplicationError::ProposalNotPending(_))
+    ));
+    assert_eq!(harness.application.stats().await.expect("stats").people, 1);
+    let stored = harness
+        .application
+        .proposal(&proposal.id)
+        .await
+        .expect("proposal")
+        .expect("exists");
+    assert_eq!(stored.proposal.status, ProposalStatus::Accepted);
+}
+
+#[tokio::test]
+async fn purge_proposal_needs_the_confirmation_typed_at_acceptance() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let person = harness
+        .application
+        .create_person(NewPerson::simple("À Purger").expect("command"), &actor)
+        .await
+        .expect("create");
+    harness
+        .application
+        .archive_entity(
+            genea_application::ArchiveEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: person.revision,
+                reason: None,
+            },
+            &actor,
+        )
+        .await
+        .expect("archive");
+    let archived = harness
+        .application
+        .export()
+        .await
+        .expect("export")
+        .people
+        .into_iter()
+        .find(|candidate| candidate.id == person.id)
+        .expect("archived person");
+    let proposal = harness
+        .application
+        .propose(
+            ProposedMutation::PurgeEntity(genea_application::PurgeEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: archived.revision,
+                confirmation: "PURGER".to_owned(),
+            }),
+            None,
+            "Purge proposée par un modèle.",
+            &Actor::ai("fake"),
+        )
+        .await
+        .expect("propose");
+
+    let refused = harness
+        .application
+        .accept_proposal(&proposal.id, &actor)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(genea_application::ApplicationError::InvalidInput(_))
+        ),
+        "the word stored in the payload must not confirm the purge: {refused:?}"
+    );
+    let stored = harness
+        .application
+        .proposal(&proposal.id)
+        .await
+        .expect("proposal")
+        .expect("exists");
+    assert_eq!(stored.proposal.status, ProposalStatus::Pending);
+    assert!(
+        harness
+            .application
+            .export()
+            .await
+            .expect("export")
+            .people
+            .iter()
+            .any(|candidate| candidate.id == person.id)
+    );
+
+    harness
+        .application
+        .accept_proposal_confirmed(&proposal.id, &actor, Some("PURGER"))
+        .await
+        .expect("confirmed purge");
+    assert!(
+        harness
+            .application
+            .export()
+            .await
+            .expect("export")
+            .people
+            .iter()
+            .all(|candidate| candidate.id != person.id)
+    );
+}
+
+#[tokio::test]
+async fn staged_media_with_a_type_contradicting_its_bytes_is_refused() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let person = harness
+        .application
+        .create_person(NewPerson::simple("Cible Média").expect("command"), &actor)
+        .await
+        .expect("create");
+    let bytes = b"<html><body>hameconnage</body></html>".to_vec();
+    let stored = harness
+        .media
+        .put(genea_storage_api::PutMedia {
+            file_name: "page.html".to_owned(),
+            mime_type: "text/html".to_owned(),
+            bytes,
+        })
+        .await
+        .expect("put");
+    for mime_type in ["text/html", "image/png"] {
+        let proposal = harness
+            .application
+            .propose(
+                ProposedMutation::CreateMedia(genea_application::StagedMedia {
+                    kind: genea_domain::MediaKind::Photograph,
+                    file_name: "page.html".to_owned(),
+                    mime_type: mime_type.to_owned(),
+                    storage_key: stored.key.clone(),
+                    content_hash: stored.content_hash.clone(),
+                    byte_size: stored.byte_size,
+                    caption: None,
+                    targets: vec![genea_domain::MediaTarget::Person(person.id.clone())],
+                }),
+                None,
+                "Média forgé.",
+                &Actor::ai("fake"),
+            )
+            .await
+            .expect("propose");
+        let result = harness
+            .application
+            .accept_proposal(&proposal.id, &actor)
+            .await;
+        assert!(result.is_err(), "{mime_type} must be refused");
+        let stored = harness
+            .application
+            .proposal(&proposal.id)
+            .await
+            .expect("proposal")
+            .expect("exists");
+        assert_eq!(stored.proposal.status, ProposalStatus::Failed);
+    }
+    assert_eq!(harness.application.stats().await.expect("stats").media, 0);
+}

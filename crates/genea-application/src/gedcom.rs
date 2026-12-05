@@ -12,9 +12,14 @@
 //! deliberately not a complete GEDCOM implementation: `OBJE` media, `SUBM`,
 //! embedded multimedia and most pedigree-conclusion qualifiers are ignored.
 //!
-//! Imported identifiers are deterministic (`gedcom-<xref>` for records,
-//! `gedcom-e<n>`/`gedcom-r<n>`/`gedcom-a<n>` for derived entities) so a reimport
-//! can be detected instead of duplicated when `skip_existing` is used.
+//! Imported identifiers are deterministic so a reimport can be detected
+//! instead of duplicated when `skip_existing` is used: `gedcom-<xref>` for
+//! records, and for derived entities an identifier built from what they
+//! describe rather than from a global extraction counter —
+//! `gedcom-<xref>-<TAG>-<n>` for the n-th `TAG` event of a record,
+//! `gedcom-r-<person>-<person>-<kind>` for a relationship and
+//! `gedcom-a-<subject>-<source>` for a citation. Adding a record or an event
+//! to the file therefore does not renumber the others.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -170,7 +175,15 @@ fn parse_raw_lines(text: &str) -> (Vec<RawLine>, Vec<String>) {
             );
             continue;
         }
-        let value = parts.next().unwrap_or_default().trim().to_owned();
+        let raw_value = parts.next().unwrap_or_default();
+        // `CONC` glues raw fragments together, so its spacing is significant.
+        let raw_value = if tag == "CONC" || tag == "CONT" {
+            raw_value
+        } else {
+            raw_value.trim()
+        };
+        // The exporter doubles a literal `@`; undo it so round-trips are stable.
+        let value = raw_value.replace("@@", "@");
         lines.push(RawLine::Record {
             level,
             xref,
@@ -232,13 +245,13 @@ fn merge_continuations(nodes: &mut [Node], index: usize) {
     for child in children {
         let tag = nodes[child].tag.as_str();
         if tag == "CONT" || tag == "CONC" {
-            let piece = nodes[child].value.trim().to_owned();
-            if !piece.is_empty() {
-                if tag == "CONT" && !nodes[index].value.is_empty() {
-                    nodes[index].value.push(' ');
-                }
-                nodes[index].value.push_str(&piece);
+            // `CONT` is a line break (empty lines included), `CONC` a plain
+            // concatenation without separator.
+            let piece = std::mem::take(&mut nodes[child].value);
+            if tag == "CONT" {
+                nodes[index].value.push('\n');
             }
+            nodes[index].value.push_str(&piece);
         } else {
             kept.push(child);
         }
@@ -430,9 +443,21 @@ struct Context<'a> {
     seen_relationships: HashSet<(String, String, String)>,
     /// (subject code, source xref) already turned into an assertion.
     seen_citations: BTreeSet<(String, String)>,
-    next_event: usize,
-    next_relationship: usize,
-    next_assertion: usize,
+    /// Events already emitted per `<record xref>-<TAG>`.
+    event_counts: HashMap<String, usize>,
+}
+
+/// Strips the import prefix so derived identifiers stay short and readable.
+fn bare(id: &str) -> &str {
+    id.strip_prefix("gedcom-").unwrap_or(id)
+}
+
+fn relationship_id(first: &PersonId, second: &PersonId, kind: &str) -> RelationshipId {
+    RelationshipId::from_trusted(format!(
+        "gedcom-r-{}-{}-{kind}",
+        bare(first.as_str()),
+        bare(second.as_str())
+    ))
 }
 
 impl Context<'_> {
@@ -509,10 +534,7 @@ impl Context<'_> {
         let documented = self.by_xref.contains_key(source_xref);
         let proposition = format!("Import GEDCOM : donnée associée à la source « {source_xref} »");
         let assertion = match Assertion::new(
-            AssertionId::from_trusted({
-                self.next_assertion += 1;
-                format!("gedcom-a{}", self.next_assertion)
-            }),
+            AssertionId::from_trusted(format!("gedcom-a-{}-{source_xref}", bare(subject.id()))),
             subject,
             proposition,
             if documented {
@@ -540,6 +562,7 @@ impl Context<'_> {
 
     fn event_from_node(
         &mut self,
+        owner_xref: &str,
         node: usize,
         kind: EventKind,
         participants: Vec<EventParticipant>,
@@ -562,10 +585,12 @@ impl Context<'_> {
             (Some(extra), None) => Some(extra),
             (None, notes) => notes,
         };
-        let id = EventId::from_trusted({
-            self.next_event += 1;
-            format!("gedcom-e{}", self.next_event)
-        });
+        let count = self
+            .event_counts
+            .entry(format!("{owner_xref}-{tag}"))
+            .or_insert(0);
+        *count += 1;
+        let id = EventId::from_trusted(format!("gedcom-{owner_xref}-{tag}-{count}"));
         let mut event = match Event::new(id, kind, date, place, participants, description, self.now)
         {
             Ok(event) => event,
@@ -730,7 +755,13 @@ fn extract_person(ctx: &mut Context<'_>, node: usize) {
         };
         let participant =
             EventParticipant::new(Context::person_id(&xref), ParticipantRole::Subject);
-        ctx.event_from_node(event_node, kind, vec![participant], description_override);
+        ctx.event_from_node(
+            &xref,
+            event_node,
+            kind,
+            vec![participant],
+            description_override,
+        );
     }
 }
 
@@ -853,6 +884,12 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
         .any(|&event| ctx.nodes[event].tag == "MARR");
     for (position, left) in spouse_ids.iter().enumerate() {
         for right in spouse_ids.iter().skip(position + 1) {
+            // A couple is the same whichever spouse is listed first.
+            let (left, right) = if left <= right {
+                (left, right)
+            } else {
+                (right, left)
+            };
             let key = (
                 left.as_str().to_owned(),
                 right.as_str().to_owned(),
@@ -870,10 +907,7 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
                     kind: SpousalKind::Unknown,
                 }
             };
-            let id = RelationshipId::from_trusted({
-                ctx.next_relationship += 1;
-                format!("gedcom-r{}", ctx.next_relationship)
-            });
+            let id = relationship_id(left, right, "spousal");
             let participants = vec![
                 RelationshipParticipant::new(left.clone(), RelationshipRole::Spouse),
                 RelationshipParticipant::new(right.clone(), RelationshipRole::Spouse),
@@ -910,10 +944,7 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
             let kind = RelationshipKind::ParentChild {
                 kind: child_kind.clone(),
             };
-            let id = RelationshipId::from_trusted({
-                ctx.next_relationship += 1;
-                format!("gedcom-r{}", ctx.next_relationship)
-            });
+            let id = relationship_id(parent, child, "parent");
             let participants = vec![
                 RelationshipParticipant::new(parent.clone(), RelationshipRole::Parent),
                 RelationshipParticipant::new(child.clone(), RelationshipRole::Child),
@@ -946,7 +977,7 @@ fn extract_family(ctx: &mut Context<'_>, node: usize) {
             ctx.warn(format!("{tag} @{xref}@ ignoré : aucun conjoint résolu"));
             continue;
         }
-        ctx.event_from_node(event_node, kind, participants, None);
+        ctx.event_from_node(&xref, event_node, kind, participants, None);
     }
 
     // Family-level source citations attach to every relationship derived
@@ -1016,9 +1047,7 @@ pub fn parse(
         warnings: Vec::new(),
         seen_relationships: HashSet::new(),
         seen_citations: BTreeSet::new(),
-        next_event: 0,
-        next_relationship: 0,
-        next_assertion: 0,
+        event_counts: HashMap::new(),
     };
 
     // SOUR records are extracted first so citations can reference them.
@@ -1262,6 +1291,50 @@ mod tests {
         let parsed = parse(text, now(), "x").expect("parse");
         let person = &parsed.people[0];
         assert_eq!(person.notes.as_deref(), Some("first line second line"));
+    }
+
+    #[test]
+    fn derived_identifiers_do_not_shift_when_the_file_grows() {
+        let before = "0 @I1@ INDI\n1 NAME A /B/\n1 DEAT\n2 DATE 1950\n0 @I2@ INDI\n1 NAME C /B/\n1 DEAT\n2 DATE 1980\n0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n";
+        let after = "0 @I0@ INDI\n1 NAME Z /B/\n1 BIRT\n2 DATE 1800\n0 @I1@ INDI\n1 NAME A /B/\n1 BIRT\n2 DATE 1900\n1 DEAT\n2 DATE 1950\n0 @I2@ INDI\n1 NAME C /B/\n1 DEAT\n2 DATE 1980\n0 @F0@ FAM\n1 HUSB @I0@\n1 CHIL @I1@\n0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n";
+        let before = parse(before, now(), "a").expect("parse");
+        let after = parse(after, now(), "a").expect("parse");
+        for event in &before.events {
+            let same = after
+                .events
+                .iter()
+                .find(|candidate| candidate.id == event.id)
+                .expect("an existing event keeps its identifier");
+            assert_eq!(same.kind, event.kind);
+            assert_eq!(same.date, event.date);
+            assert_eq!(same.participants, event.participants);
+        }
+        assert_eq!(before.events[0].id.as_str(), "gedcom-I1-DEAT-1");
+        for relationship in &before.relationships {
+            let same = after
+                .relationships
+                .iter()
+                .find(|candidate| candidate.id == relationship.id)
+                .expect("an existing relationship keeps its identifier");
+            assert_eq!(same.participants, relationship.participants);
+        }
+    }
+
+    #[test]
+    fn a_couple_is_deduplicated_whatever_the_spouse_order() {
+        let text = "0 @I1@ INDI\n1 NAME A /B/\n0 @I2@ INDI\n1 NAME C /D/\n0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n0 @F2@ FAM\n1 HUSB @I2@\n1 WIFE @I1@\n";
+        let parsed = parse(text, now(), "a").expect("parse");
+        assert_eq!(parsed.relationships.len(), 1);
+    }
+
+    #[test]
+    fn cont_is_a_line_break_conc_a_raw_concatenation_and_at_signs_are_unescaped() {
+        let text = "0 @I1@ INDI\n1 NAME A /B/\n1 NOTE fils de Jean\n2 CONC  Dupont, voir @@I1@@\n2 CONT\n2 CONT fin\n";
+        let parsed = parse(text, now(), "x").expect("parse");
+        assert_eq!(
+            parsed.people[0].notes.as_deref(),
+            Some("fils de Jean Dupont, voir @I1@\n\nfin")
+        );
     }
 
     #[test]

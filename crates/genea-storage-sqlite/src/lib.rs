@@ -1394,6 +1394,7 @@ impl ProposalStore for SqliteStore {
     async fn set_proposal_status(
         &self,
         id: &str,
+        expected: ProposalStatus,
         status: ProposalStatus,
         decided_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
@@ -1401,12 +1402,32 @@ impl ProposalStore for SqliteStore {
         self.call(move |connection| {
             let changed = connection
                 .execute(
-                    "UPDATE proposals SET status = ?2, decided_at = ?3 WHERE id = ?1",
-                    params![id, status.as_str(), convert::time_text(decided_at)],
+                    "UPDATE proposals SET status = ?2, decided_at = ?3
+                     WHERE id = ?1 AND status = ?4",
+                    params![
+                        id,
+                        status.as_str(),
+                        convert::time_text(decided_at),
+                        expected.as_str()
+                    ],
                 )
                 .map_err(convert::db_error)?;
             if changed == 0 {
-                return Err(StorageError::not_found("proposal", id));
+                let exists: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM proposals WHERE id = ?1)",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .map_err(convert::db_error)?;
+                return Err(if exists {
+                    StorageError::conflict(format!(
+                        "proposal {id} is no longer {}",
+                        expected.as_str()
+                    ))
+                } else {
+                    StorageError::not_found("proposal", id)
+                });
             }
             Ok(())
         })

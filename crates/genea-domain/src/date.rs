@@ -43,11 +43,32 @@ impl DateQualifier {
 }
 
 /// A calendar date with optional month and day precision.
+///
+/// Deserialisation goes through [`CalendarDate::validate`], so an impossible
+/// date cannot enter through JSON (imports, proposals, stored payloads).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "CalendarDateRepr")]
 pub struct CalendarDate {
     pub year: i32,
     pub month: Option<u8>,
     pub day: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct CalendarDateRepr {
+    year: i32,
+    #[serde(default)]
+    month: Option<u8>,
+    #[serde(default)]
+    day: Option<u8>,
+}
+
+impl TryFrom<CalendarDateRepr> for CalendarDate {
+    type Error = DomainError;
+
+    fn try_from(repr: CalendarDateRepr) -> Result<Self, Self::Error> {
+        Self::new(repr.year, repr.month, repr.day)
+    }
 }
 
 impl CalendarDate {
@@ -139,6 +160,7 @@ fn is_leap_year(year: i32) -> bool {
 /// `from` is always present. `to` is only present for `Between`. The
 /// qualifier describes how the interval relates to the asserted fact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "GenealogicalDateRepr")]
 pub struct GenealogicalDate {
     pub from: CalendarDate,
     pub to: Option<CalendarDate>,
@@ -147,7 +169,57 @@ pub struct GenealogicalDate {
     pub original: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct GenealogicalDateRepr {
+    from: CalendarDate,
+    #[serde(default)]
+    to: Option<CalendarDate>,
+    qualifier: DateQualifier,
+    #[serde(default)]
+    original: Option<String>,
+}
+
+impl TryFrom<GenealogicalDateRepr> for GenealogicalDate {
+    type Error = DomainError;
+
+    fn try_from(repr: GenealogicalDateRepr) -> Result<Self, Self::Error> {
+        let date = Self {
+            from: repr.from,
+            to: repr.to,
+            qualifier: repr.qualifier,
+            original: repr.original,
+        };
+        date.validate()?;
+        Ok(date)
+    }
+}
+
 impl GenealogicalDate {
+    /// The single validation of a date as a whole: both bounds are calendar
+    /// dates, an upper bound exists exactly for `Between`, and the interval
+    /// is ordered. Events, relationships and deserialisation all use it.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        self.from.validate()?;
+        match (self.qualifier, self.to) {
+            (DateQualifier::Between, Some(to)) => {
+                to.validate()?;
+                if self.from > to {
+                    return Err(DomainError::invalid_date(
+                        "the start of an interval must not be after its end",
+                    ));
+                }
+                Ok(())
+            }
+            (DateQualifier::Between, None) => Err(DomainError::invalid_date(
+                "an interval needs an upper bound",
+            )),
+            (_, Some(_)) => Err(DomainError::invalid_date(
+                "only an interval may have an upper bound",
+            )),
+            (_, None) => Ok(()),
+        }
+    }
+
     pub fn exact(date: CalendarDate) -> Result<Self, DomainError> {
         date.validate()?;
         Ok(Self {
@@ -428,5 +500,60 @@ mod tests {
     fn preserves_original_wording() {
         let date = GenealogicalDate::parse("vers 1780").expect("valid");
         assert_eq!(date.original.as_deref(), Some("vers 1780"));
+    }
+
+    #[test]
+    fn validate_covers_both_bounds_and_the_interval_shape() {
+        let good = CalendarDate::new(1900, None, None).expect("date");
+        let bad = CalendarDate {
+            year: 0,
+            month: Some(13),
+            day: Some(40),
+        };
+        let date = |from, to, qualifier| GenealogicalDate {
+            from,
+            to,
+            qualifier,
+            original: None,
+        };
+        assert!(
+            date(good, Some(bad), DateQualifier::Between)
+                .validate()
+                .is_err()
+        );
+        assert!(date(good, None, DateQualifier::Between).validate().is_err());
+        assert!(
+            date(good, Some(good), DateQualifier::Exact)
+                .validate()
+                .is_err()
+        );
+        let later = CalendarDate::new(1910, None, None).expect("date");
+        assert!(
+            date(later, Some(good), DateQualifier::Between)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            date(good, Some(later), DateQualifier::Between)
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn deserialisation_refuses_impossible_dates() {
+        assert!(serde_json::from_str::<CalendarDate>(r#"{"year":0,"month":13,"day":40}"#).is_err());
+        assert!(
+            serde_json::from_str::<GenealogicalDate>(
+                r#"{"from":{"year":1900,"month":null,"day":null},"to":null,"qualifier":"between","original":null}"#
+            )
+            .is_err()
+        );
+        let date = GenealogicalDate::parse("entre 1900 et 1910").expect("date");
+        let json = serde_json::to_string(&date).expect("json");
+        assert_eq!(
+            serde_json::from_str::<GenealogicalDate>(&json).expect("round trip"),
+            date
+        );
     }
 }

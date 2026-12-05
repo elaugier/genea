@@ -5,6 +5,8 @@
 //!   required for every launch;
 //! * manifest entrypoints are relative and may not escape the extension
 //!   directory (an explicit override exists for development);
+//! * the child starts from an empty environment plus a short allowlist, so
+//!   secrets held by the host process (API keys) are never inherited;
 //! * genealogical data is only forwarded after checking declared permissions;
 //! * every request has a timeout and the child is killed when the host drops.
 
@@ -77,6 +79,12 @@ impl ExtensionHost {
             "starting extension process"
         );
         let mut child = Command::new(&entrypoint)
+            .env_clear()
+            .envs(
+                INHERITED_ENVIRONMENT
+                    .iter()
+                    .filter_map(|name| std::env::var_os(name).map(|value| (name, value))),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -341,6 +349,24 @@ impl Drop for ExtensionHost {
         let _ = self.child.start_kill();
     }
 }
+
+/// The only variables an extension inherits: what a process needs to start
+/// and behave normally (library lookup, temporary files, locale). Anything
+/// else, including provider API keys, stays in the host.
+const INHERITED_ENVIRONMENT: &[&str] = &[
+    "PATH",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+];
 
 fn resolve_override(path: &Path) -> ExtensionResult<PathBuf> {
     let candidate = if path.is_absolute() {

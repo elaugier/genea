@@ -39,7 +39,8 @@ Recommandations :
 - traiter `genea export` et `genea backup` comme des copies sensibles.
 
 La suppression ordinaire est un archivage logique restaurable. La purge
-physique exige une confirmation textuelle et supprime la ligne de la base
+physique exige une confirmation textuelle, saisie par la personne qui accepte
+la proposition de purge et jamais lue dans la proposition elle-même, et supprime la ligne de la base
 actuelle, mais elle ne réécrit pas les sauvegardes, exports ou copies déjà
 créés : ces fichiers peuvent toujours contenir la donnée purgée.
 
@@ -78,12 +79,14 @@ en-tête `Host` ne sera pas accepté.
 ### Vérification de `Origin`
 
 Si l'en-tête `Origin` est présent, son schéma doit être `http://` ou
-`https://` et son autorité doit satisfaire la même règle loopback. Une page
-distante ne peut donc pas déclencher une requête cross-origin acceptée.
+`https://` (sans tenir compte de la casse) et son autorité doit satisfaire la
+même règle loopback. Un `Origin` présent mais illisible est refusé, comme un
+`Host` illisible. Une page distante ne peut donc pas déclencher une requête
+cross-origin acceptée.
 
 ### En-têtes de réponse
 
-Toutes les réponses reçoivent :
+Toutes les réponses, y compris les refus `403` du garde local, reçoivent :
 
 | En-tête | Valeur |
 | --- | --- |
@@ -306,8 +309,16 @@ qu'un identifiant de média ; la clé de stockage est lue dans la base, jamais
 dans l'URL. Le nom de fichier téléchargé est assaini avant d'être placé dans
 `Content-Disposition`.
 
-Les médias ne sont pas téléversés depuis l'interface web dans le MVP. Le
-contenu est servi avec le type MIME enregistré et `nosniff`.
+L'interface web peut téléverser des images et des PDF : les octets sont
+placés en attente et les métadonnées ne sont enregistrées qu'après acceptation
+humaine. Le type déclaré doit correspondre à la signature binaire, au
+téléversement puis de nouveau à l'acceptation de la proposition.
+
+`/api/media/{id}` n'affiche `inline` que les types d'une liste blanche (JPEG,
+PNG, GIF, WebP, PDF) dont la signature binaire confirme le type enregistré.
+Tout autre média est servi en `application/octet-stream` avec
+`Content-Disposition: attachment`, toujours avec `nosniff` : un contenu HTML
+ou texte n'est jamais rendu dans l'origine de l'application.
 
 ## Audit et provenance
 
@@ -328,7 +339,8 @@ au compte.
 - Les dépendances Rust sont déclarées et verrouillées par `Cargo.lock`.
 - Aucun crate n'active `unsafe` ; le workspace interdit `unsafe_code`.
 - Le fournisseur `fake` ne fait aucun accès réseau.
-- L'adaptateur OpenAI n'appelle que l'URL configurée.
+- L'adaptateur OpenAI n'appelle que l'URL configurée : les redirections HTTP
+  ne sont pas suivies, une réponse `3xx` est une erreur du fournisseur.
 - Le serveur web n'émet aucune requête sortante en dehors du fournisseur de
   modèle configuré ; l'onglet Assistant applique donc les mêmes règles
   `allow_remote_data` que la CLI et la TUI.

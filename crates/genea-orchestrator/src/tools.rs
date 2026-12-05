@@ -827,7 +827,7 @@ async fn resolve_person_reference(context: &ToolContext<'_>, id: PersonId) -> To
             return Ok(person);
         }
         let explanation = match status {
-            ProposalStatus::Pending => {
+            ProposalStatus::Pending | ProposalStatus::Applying => {
                 "la proposition de création attend une décision dans Genea (/accepter dans le terminal ou le bouton Accepter dans le navigateur). Demande à l’utilisateur de l’accepter, puis reprends au prochain message"
             }
             ProposalStatus::Accepted => {

@@ -22,14 +22,15 @@ pub use actor::Actor;
 pub use clock::{Clock, IdGenerator, SequenceIdGenerator, SystemClock, UuidGenerator};
 pub use commands::{
     ArchiveEntity, DeletePerson, MediaMetadataChange, NewAssertion, NewEvent, NewMedia, NewPerson,
-    NewRelationship, NewSource, ProposedMutation, PurgeEntity, RestoreEntity, StagedMedia,
-    UpdateAssertion, UpdateEvent, UpdateMedia, UpdatePerson, UpdateRelationship, UpdateSource,
+    NewRelationship, NewSource, PURGE_CONFIRMATION, ProposedMutation, PurgeEntity, RestoreEntity,
+    StagedMedia, UpdateAssertion, UpdateEvent, UpdateMedia, UpdatePerson, UpdateRelationship,
+    UpdateSource,
 };
 pub use error::{AppResult, ApplicationError};
 pub use gedcom::{GedcomError, GedcomStats, ImportReport, ParsedGedcom, parse as parse_gedcom};
 pub use gedcom_export::{GedcomExport, export as export_gedcom_text};
 pub use json_import::{JsonImportReport, JsonImportStats, prepare as prepare_json_import};
-pub use service::{Application, ExportBundle, ExportMedia};
+pub use service::{Application, ExportBundle, ExportMedia, sniff_media_type};
 pub use types::{
     EventView, PersonDetail, PersonSummary, ProposalView, RelationshipView, SearchHitView,
     SubjectDescription, TimelineEntry, TimelineView, TreeEdge, TreeNode, TreeView,

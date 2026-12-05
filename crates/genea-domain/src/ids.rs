@@ -15,9 +15,17 @@ use crate::error::DomainError;
 macro_rules! identifier {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
         #[serde(transparent)]
         pub struct $name(String);
+
+        /// Deserialisation is a trust boundary: it applies the same rules
+        /// as [`Self::new`], so an empty or oversized identifier is refused.
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+            }
+        }
 
         impl $name {
             /// Creates a validated identifier.
@@ -155,6 +163,18 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PersonId>(&json).expect("deserialise"),
             id
+        );
+    }
+
+    #[test]
+    fn deserialisation_applies_the_constructor_rules() {
+        assert!(serde_json::from_str::<PersonId>(r#""""#).is_err());
+        assert!(serde_json::from_str::<PersonId>(&format!("\"{}\"", "x".repeat(300))).is_err());
+        assert_eq!(
+            serde_json::from_str::<PersonId>(r#""p1""#)
+                .expect("id")
+                .as_str(),
+            "p1"
         );
     }
 }

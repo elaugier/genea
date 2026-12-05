@@ -47,7 +47,8 @@ use tracing_subscriber::EnvFilter;
     long_about = None
 )]
 struct Cli {
-    /// Fichier de configuration TOML (défaut : ./genea.toml s'il existe).
+    /// Fichier de configuration TOML (défaut : ./genea.toml s'il existe, sinon
+    /// celui du dossier de données utilisateur).
     #[arg(long, global = true, value_name = "FICHIER")]
     config: Option<PathBuf>,
     /// Sortie JSON lisible par une machine.
@@ -285,7 +286,12 @@ enum ProposalCommand {
         status: Option<String>,
     },
     /// Accepte et applique une proposition.
-    Accept { id: String },
+    Accept {
+        id: String,
+        /// Mot de confirmation exigé pour accepter une purge définitive (PURGER).
+        #[arg(long)]
+        confirmation: Option<String>,
+    },
     /// Rejette une proposition.
     Reject { id: String },
 }
@@ -1125,10 +1131,10 @@ async fn cmd_proposals(
             }
             Ok(())
         }
-        ProposalCommand::Accept { id } => {
+        ProposalCommand::Accept { id, confirmation } => {
             runtime
                 .application
-                .accept_proposal(&id, &Actor::user())
+                .accept_proposal_confirmed(&id, &Actor::user(), confirmation.as_deref())
                 .await?;
             if json_output {
                 print_json(&json!({"accepted": id}))?;

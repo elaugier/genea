@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::DomainError;
 use crate::ids::SourceId;
 use crate::person::Metadata;
-use crate::{validate_metadata, validate_optional_text, validate_required_text};
+use crate::{validate_metadata, validate_optional_text, validate_single_line};
 
 /// Broad categories of sources. The category does not imply reliability.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,9 +47,7 @@ impl SourceKind {
             "oral_testimony" => Self::OralTestimony,
             "publication" => Self::Publication,
             "database" => Self::Database,
-            other if other.starts_with("other:") => {
-                Self::Other(other.trim_start_matches("other:").to_owned())
-            }
+            other if other.starts_with("other:") => Self::Other(other["other:".len()..].to_owned()),
             other => return Err(crate::error::unknown_value("source kind", other)),
         })
     }
@@ -67,7 +65,7 @@ impl SourceKind {
             "témoignage" | "temoin" | "oral" | "oral_testimony" => Self::OralTestimony,
             "publication" | "livre" | "book" => Self::Publication,
             "base" | "database" => Self::Database,
-            other => Self::Other(validate_required_text("source kind", other, 100)?),
+            other => Self::Other(validate_single_line("source kind", other, 100)?),
         })
     }
 
@@ -124,7 +122,7 @@ impl Source {
         let source = Self {
             id,
             kind,
-            title: validate_required_text("source title", &title.into(), 1000)?,
+            title: validate_single_line("source title", &title.into(), 1000)?,
             archive_reference: None,
             repository: None,
             description: None,
@@ -142,7 +140,7 @@ impl Source {
     }
 
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_required_text("source title", &self.title, 1000)?;
+        validate_single_line("source title", &self.title, 1000)?;
         validate_optional_text("archive reference", self.archive_reference.as_deref())?;
         validate_optional_text("repository", self.repository.as_deref())?;
         validate_optional_text("source description", self.description.as_deref())?;

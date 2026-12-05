@@ -5,7 +5,7 @@ use crate::date::GenealogicalDate;
 use crate::error::DomainError;
 use crate::ids::{EventId, PersonId};
 use crate::person::Metadata;
-use crate::{validate_metadata, validate_optional_text, validate_required_text};
+use crate::{validate_metadata, validate_optional_text, validate_single_line};
 
 /// Event kinds. Custom kinds are first-class: genealogical practice is larger
 /// than any fixed enumeration.
@@ -56,7 +56,7 @@ impl EventKind {
             "military_service" => Self::MilitaryService,
             "migration" => Self::Migration,
             other if other.starts_with("custom:") => {
-                Self::Custom(other.trim_start_matches("custom:").to_owned())
+                Self::Custom(other["custom:".len()..].to_owned())
             }
             other => return Err(crate::error::unknown_value("event kind", other)),
         })
@@ -79,7 +79,7 @@ impl EventKind {
             "profession" | "occupation" => Self::Occupation,
             "service militaire" | "military" | "military_service" => Self::MilitaryService,
             "migration" | "émigration" | "emigration" => Self::Migration,
-            other => Self::Custom(validate_required_text("event kind", other, 100)?),
+            other => Self::Custom(validate_single_line("event kind", other, 100)?),
         })
     }
 
@@ -114,7 +114,7 @@ pub struct Place {
 
 impl Place {
     pub fn new(name: impl Into<String>) -> Result<Self, DomainError> {
-        let name = validate_required_text("place name", &name.into(), 500)?;
+        let name = validate_single_line("place name", &name.into(), 500)?;
         Ok(Self {
             name,
             locality: None,
@@ -125,7 +125,7 @@ impl Place {
     }
 
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_required_text("place name", &self.name, 500)?;
+        validate_single_line("place name", &self.name, 500)?;
         if let Some((lat, lon)) = self.coordinates
             && (!(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon))
         {
@@ -195,9 +195,7 @@ impl ParticipantRole {
             "witness" => Self::Witness,
             "officiant" => Self::Officiant,
             "informant" => Self::Informant,
-            other if other.starts_with("other:") => {
-                Self::Other(other.trim_start_matches("other:").to_owned())
-            }
+            other if other.starts_with("other:") => Self::Other(other["other:".len()..].to_owned()),
             other => return Err(crate::error::unknown_value("participant role", other)),
         })
     }
@@ -212,7 +210,7 @@ impl ParticipantRole {
             "témoin" | "temoin" | "witness" => Self::Witness,
             "officiant" | "officier" => Self::Officiant,
             "informateur" | "informant" => Self::Informant,
-            other => Self::Other(validate_required_text("participant role", other, 100)?),
+            other => Self::Other(validate_single_line("participant role", other, 100)?),
         })
     }
 
@@ -296,10 +294,7 @@ impl Event {
 
     pub fn validate(&self) -> Result<(), DomainError> {
         if let Some(date) = &self.date {
-            date.from.validate()?;
-            if let Some(to) = &date.to {
-                to.validate()?;
-            }
+            date.validate()?;
         }
         if let Some(place) = &self.place {
             place.validate()?;

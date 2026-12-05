@@ -136,17 +136,18 @@ impl Config {
         Ok(config)
     }
 
-    /// Loads `genea.toml` when it exists, otherwise returns built-in defaults.
+    /// Loads the explicit file, or the shared default one when it exists,
+    /// otherwise returns built-in defaults.
     pub fn load_optional(explicit: Option<&Path>) -> Result<Self> {
         if let Some(path) = explicit {
-            Self::load(path)
-        } else {
-            let default = Path::new("genea.toml");
-            if default.exists() {
-                Self::load(default)
-            } else {
-                Ok(Self::default())
+            return Self::load(path);
+        }
+        match default_config_path() {
+            Some(path) if path.exists() => {
+                tracing::info!(config = %path.display(), "configuration loaded");
+                Self::load(&path)
             }
+            _ => Ok(Self::default()),
         }
     }
 
@@ -172,6 +173,35 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
     } else {
         base.join(path)
     }
+}
+
+/// The configuration file every subcommand uses when `--config` is absent:
+/// `./genea.toml` when the current directory is a project, otherwise
+/// `genea.toml` in the per-user data directory. `launch` and the other
+/// subcommands must agree on this, or they would show different databases.
+pub fn default_config_path() -> Option<PathBuf> {
+    let local = Path::new("genea.toml");
+    if local.exists() {
+        return Some(local.to_path_buf());
+    }
+    data_directory().map(|directory| directory.join("genea.toml"))
+}
+
+/// Per-user data directory of the packaged application.
+pub fn data_directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let path = std::env::var_os("LOCALAPPDATA").map(|home| PathBuf::from(home).join("Genea"));
+    #[cfg(target_os = "macos")]
+    let path = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support/Genea"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let path = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| Path::new(value).is_absolute())
+        .map(|home| PathBuf::from(home).join("genea"))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/genea"))
+        });
+    path
 }
 
 #[cfg(test)]

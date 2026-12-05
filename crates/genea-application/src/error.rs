@@ -30,6 +30,16 @@ pub enum ApplicationError {
 }
 
 impl ApplicationError {
+    /// Whether retrying the same operation later may succeed (backend or
+    /// file-system failure), as opposed to a rejection of the request itself.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(StorageError::Backend(_) | StorageError::Io(_)) | Self::Io(_)
+        )
+    }
+
     #[must_use]
     pub fn user_message(&self) -> String {
         match self {

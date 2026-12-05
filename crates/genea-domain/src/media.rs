@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::DomainError;
 use crate::ids::{AssertionId, EventId, MediaId, PersonId, SourceId};
 use crate::person::Metadata;
-use crate::{validate_metadata, validate_optional_text, validate_required_text};
+use crate::{
+    validate_metadata, validate_optional_text, validate_required_text, validate_single_line,
+};
 
 /// Kind of media object. The MIME type is authoritative for rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -38,9 +40,7 @@ impl MediaKind {
             "audio" => Self::Audio,
             "video" => Self::Video,
             "map" => Self::Map,
-            other if other.starts_with("other:") => {
-                Self::Other(other.trim_start_matches("other:").to_owned())
-            }
+            other if other.starts_with("other:") => Self::Other(other["other:".len()..].to_owned()),
             other => return Err(crate::error::unknown_value("media kind", other)),
         })
     }
@@ -170,7 +170,7 @@ impl Media {
         if mime.len() > 255 {
             return Err(DomainError::validation("media MIME type is too long"));
         }
-        let file_name = validate_required_text("media file name", &self.file_name, 500)?;
+        let file_name = validate_single_line("media file name", &self.file_name, 500)?;
         if file_name.contains('/') || file_name.contains('\\') {
             return Err(DomainError::validation(
                 "media file name must not contain path separators",

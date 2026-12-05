@@ -616,7 +616,12 @@ pub async fn run_proposal_conformance(store: &dyn ProposalStore, namespace: &str
     )?;
 
     store
-        .set_proposal_status(&id, ProposalStatus::Accepted, now())
+        .set_proposal_status(
+            &id,
+            ProposalStatus::Pending,
+            ProposalStatus::Accepted,
+            now(),
+        )
         .await
         .map_err(|e| e.to_string())?;
     ensure(
@@ -626,6 +631,18 @@ pub async fn run_proposal_conformance(store: &dyn ProposalStore, namespace: &str
             .map_err(|e| e.to_string())?
             .is_some_and(|value| value.status == ProposalStatus::Accepted),
         "proposal status update must persist",
+    )?;
+    ensure(
+        store
+            .set_proposal_status(
+                &id,
+                ProposalStatus::Pending,
+                ProposalStatus::Rejected,
+                now(),
+            )
+            .await
+            .is_err_and(|error| error.is_conflict()),
+        "a stale expected status must be a conflict",
     )?;
     Ok(())
 }

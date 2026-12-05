@@ -65,9 +65,11 @@ fn placement(kind: &EventKind) -> Placement {
 
 // -------------------------------------------------------------------- helpers
 
-/// Escapes a literal `@` as `@@` (GEDCOM 5.5.1 rule for data values).
+/// Escapes a literal `@` as `@@` (GEDCOM 5.5.1 rule for data values) and
+/// flattens line breaks and NUL: a value is written on one physical line, so a
+/// raw line break would otherwise start a forged record.
 fn escape(value: &str) -> String {
-    value.replace('@', "@@")
+    value.replace(['\n', '\r', '\0'], " ").replace('@', "@@")
 }
 
 /// Splits a value into a first line and continuation lines.
@@ -874,5 +876,43 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("ne décrit pas"))
         );
+    }
+
+    #[test]
+    fn at_signs_and_multi_line_notes_survive_two_round_trips() {
+        let notes = "voir @I1@ et a@b.fr\n\ntroisième ligne";
+        let person = Person::new(
+            PersonId::from_trusted("p1"),
+            vec![PersonName::simple("Jean Dupont").expect("name")],
+            None,
+            Some(notes.to_owned()),
+            now(),
+        )
+        .expect("person");
+        let mut data = bundle(vec![person], Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for cycle in 0..2 {
+            let exported = export(&data);
+            let parsed =
+                crate::parse_gedcom(&exported.text, now(), "roundtrip.ged").expect("parse");
+            assert_eq!(parsed.people.len(), 1, "cycle {cycle}: {}", exported.text);
+            assert_eq!(
+                parsed.people[0].notes.as_deref(),
+                Some(notes),
+                "cycle {cycle}"
+            );
+            data = bundle(
+                parsed.people,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_break_in_a_single_line_value_cannot_forge_a_record() {
+        assert_eq!(escape("Jean\n0 @I99@ INDI\r\0"), "Jean 0 @@I99@@ INDI  ");
+        assert!(PersonName::simple("Jean\n0 @I99@ INDI").is_err());
     }
 }

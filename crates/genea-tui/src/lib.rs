@@ -218,26 +218,9 @@ impl Tui {
     }
 
     pub async fn run(mut self) -> io::Result<()> {
-        enable_raw_mode()?;
-        let mut output = stdout();
-        execute!(output, EnterAlternateScreen, EnableMouseCapture)?;
-        let backend = CrosstermBackend::new(output);
-        let mut terminal = match Terminal::new(backend) {
-            Ok(terminal) => terminal,
-            Err(error) => {
-                let _ = disable_raw_mode();
-                return Err(error);
-            }
-        };
-        let result = self.event_loop(&mut terminal).await;
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            terminal.backend_mut(),
-            LeaveAlternateScreen,
-            DisableMouseCapture
-        );
-        let _ = terminal.show_cursor();
-        result
+        let _guard = TerminalGuard::enter()?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        self.event_loop(&mut terminal).await
     }
 
     async fn event_loop(
@@ -445,8 +428,12 @@ impl Tui {
             "medias" | "médias" => self.open_media(args.join(" ").trim()).await,
             "fichiers" => self.open_companion(CompanionView::Files),
             "propositions" | "proposals" => self.open_proposals().await,
-            "accepter" | "accept" => self.decide_proposal(true, first_arg(args)).await,
-            "rejeter" | "reject" => self.decide_proposal(false, first_arg(args)).await,
+            "accepter" | "accept" => {
+                let confirmation = args.get(1).cloned();
+                self.decide_proposal(true, args.first().cloned(), confirmation)
+                    .await;
+            }
+            "rejeter" | "reject" => self.decide_proposal(false, first_arg(args), None).await,
             "nouveau" | "new" => {
                 if args.is_empty() {
                     self.push_error("Usage : /nouveau <nom>");
@@ -715,7 +702,12 @@ impl Tui {
         }
     }
 
-    async fn decide_proposal(&mut self, accept: bool, id: Option<String>) {
+    async fn decide_proposal(
+        &mut self,
+        accept: bool,
+        id: Option<String>,
+        confirmation: Option<String>,
+    ) {
         let id = match id {
             Some(id) => id,
             None => match self
@@ -739,7 +731,9 @@ impl Tui {
         };
         let actor = Actor::user();
         let result = if accept {
-            self.application.accept_proposal(&id, &actor).await
+            self.application
+                .accept_proposal_confirmed(&id, &actor, confirmation.as_deref())
+                .await
         } else {
             self.application.reject_proposal(&id, &actor).await
         };
@@ -1405,7 +1399,7 @@ fn proposal_lines(proposals: &[ProposalView]) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for view in proposals {
         let color = match view.proposal.status {
-            ProposalStatus::Pending => Color::Yellow,
+            ProposalStatus::Pending | ProposalStatus::Applying => Color::Yellow,
             ProposalStatus::Accepted => Color::Green,
             ProposalStatus::Rejected | ProposalStatus::Failed => Color::Red,
         };
@@ -1510,6 +1504,46 @@ fn life_span(person: &PersonSummary) -> String {
 
 fn yes_no(value: bool) -> &'static str {
     if value { "oui" } else { "non" }
+}
+
+/// Puts the terminal back in its normal state. Safe to call more than once.
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        crossterm::cursor::Show
+    );
+}
+
+/// Owns the raw mode and the alternate screen: whatever ends the session
+/// (normal return, error or panic), the user's shell is restored.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+        // Restore before the panic message is printed, otherwise it is lost
+        // in the alternate screen and the shell stays in raw mode.
+        PANIC_HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                restore_terminal();
+                previous(info);
+            }));
+        });
+        enable_raw_mode()?;
+        let guard = Self;
+        execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
 }
 
 fn first_arg(args: &[String]) -> Option<String> {
