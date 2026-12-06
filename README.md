@@ -107,13 +107,16 @@ Pour connecter un vrai modèle, suivez la section précédente avec le
 
 La commande `genea launch --demo` démarre une session séparée avec un arbre
 fictif et quelques commandes simulées. Essayez `arbre de Marcel Verdier`, puis
-`/voir`. Pour ouvrir un projet créé avec `init`, utilisez
-`genea --config chemin/vers/genea.toml launch`. La commande `genea launch --web`
+`/voir`. Toutes les commandes, `launch` compris, lisent le même fichier par
+défaut : `./genea.toml` s'il existe dans le répertoire courant (projet créé
+avec `init`), sinon celui du dossier de données utilisateur. Le chemin chargé
+est affiché au lancement ; `genea --config chemin/vers/genea.toml launch`
+désigne explicitement un autre projet. La commande `genea launch --web`
 ouvre directement l’interface web complète pour les sessions dans le navigateur.
 
 ### Développement depuis les sources
 
-Prérequis : Rust 1.88 ou plus récent et un compilateur C pour `rusqlite`
+Prérequis : Rust 1.89 ou plus récent et un compilateur C pour `rusqlite`
 (`bundled`). Le reste ne demande ni GPU, ni service externe, ni modèle.
 
 ```powershell
@@ -174,13 +177,14 @@ anglaises et exerce le pipeline complet (outils, propositions, audit).
 | `genea import gedcom <fichier>` | importe un GEDCOM 5.x (sous-ensemble, voir ci-dessous) |
 | `genea import json <fichier>` | restaure un export JSON genea versionné |
 | `genea backup <destination>` | sauvegarde cohérente de SQLite |
+| `genea media-gc [--apply]` | liste, puis supprime avec `--apply`, les fichiers médias que plus rien ne référence |
 | `genea restore <sauvegarde> --yes` | restaure une sauvegarde validée, après confirmation |
 | `genea support-bundle <fichier.json>` | écrit un diagnostic relisable sans contenu généalogique |
 | `genea ext list/call` | lit ou exécute une extension approuvée |
 | `genea ai status/probe/chat` | état du fournisseur, sonde d'outils, conversation sans TUI |
 
 Options globales : `--config <fichier>` (par défaut `./genea.toml` s'il
-existe), `--json` et `--verbose`. Les messages destinés à l'utilisateur sont en
+existe, sinon le `genea.toml` du dossier de données utilisateur), `--json` et `--verbose`. Les messages destinés à l'utilisateur sont en
 français ; les identifiants, codes et schémas JSON sont stables et en anglais.
 
 ## Interface terminal
@@ -198,7 +202,7 @@ Commandes explicites (aucune IA requise) :
 /fichiers                  ouvre l’import, l’export et la sauvegarde
 /sources                    liste des sources
 /propositions               toutes les propositions
-/accepter [id]              accepte une proposition
+/accepter [id] [PURGER]     accepte une proposition (PURGER pour une purge)
 /rejeter [id]               rejette une proposition
 /nouveau <nom>              crée une personne (action humaine directe)
 /relation <parent|conjoint|fratrie> <a> <b> [nature]
@@ -250,7 +254,10 @@ Les gros exports JSON avec médias restent possibles avec la CLI.
 
 ## Configuration
 
-Le fichier par défaut est `genea.toml` dans le répertoire courant. Les chemins
+Le fichier par défaut est `genea.toml` dans le répertoire courant ; à défaut,
+celui du dossier de données utilisateur (`%LOCALAPPDATA%\Genea`,
+`~/Library/Application Support/Genea` ou `$XDG_DATA_HOME/genea`), créé par
+`genea launch`. Les chemins
 relatifs sont résolus par rapport au dossier du fichier de configuration. Un
 exemple commenté est fourni dans [`config/example.toml`](config/example.toml).
 
@@ -318,8 +325,9 @@ Ollama expose une API compatible sur `http://127.0.0.1:11434/v1`. Voir
 Les manifestes sont des données : les charger n'exécute rien. Une extension ne
 démarre qu'après une décision de confiance explicite (`--approve` dans la CLI,
 `TrustDecision::Approved` dans le code). Le point d'entrée doit être relatif au
-répertoire du manifeste (ou un nom trouvé dans `PATH`), sans chemin absolu ni
-`..`. Les permissions de lecture sont vérifiées avant tout transfert de données.
+répertoire du manifeste (jamais résolu via `PATH`), sans chemin absolu ni
+`..`. Le processus démarre avec un environnement réduit : les clés d'API de
+l'hôte ne lui sont pas transmises. Les permissions de lecture sont vérifiées avant tout transfert de données.
 
 Exemple fourni : `extensions/examples/lifespan`, qui calcule une durée de vie à
 partir des événements de naissance et de décès.
@@ -413,9 +421,15 @@ base en une seule transaction atomique, avec une entrée d'audit
 - dates `ABT`/`BEF`/`AFT`/`BET…AND`/`FROM…TO`, mois français et anglais,
   lignes de continuation et `CONT`/`CONC`.
 
-Les identifiants importés sont déterministes (`gedcom-<xref>` pour les
-enregistrements, `gedcom-e<n>`/`gedcom-r<n>`/`gedcom-a<n>` pour les entités
-dérivées). Relancer le même fichier échoue proprement ; `--skip-existing`
+Les identifiants importés sont déterministes : `gedcom-<xref>` pour les
+enregistrements, et pour les entités dérivées un identifiant construit sur ce
+qu'elles décrivent (`gedcom-<xref>-<BALISE>-<n>` pour un événement,
+`gedcom-r-<personne>-<personne>-<nature>` pour une relation,
+`gedcom-a-<sujet>-<source>` pour une citation). Ajouter un enregistrement au
+fichier ne renumérote donc pas les autres. Une base importée avec une version
+antérieure porte encore les anciens identifiants (`gedcom-e<n>`,
+`gedcom-r<n>`, `gedcom-a<n>`) : y réimporter le même fichier avec
+`--skip-existing` recréerait événements, relations et citations. Relancer le même fichier échoue proprement ; `--skip-existing`
 ignore les enregistrements déjà présents et `--dry-run` affiche l'analyse sans
 rien écrire :
 
@@ -465,8 +479,9 @@ fournisseur de stockage. Les tests d'intégration utilisent la vraie base SQLite
 et le vrai magasin de médias, sans mock réseau.
 
 La CI GitHub Actions (`.github/workflows/ci.yml`) exécute `fmt`, `clippy` avec
-`-D warnings` et tous les tests sur Linux et Windows, avec Rust 1.96 et
-`Cargo.lock` verrouillé.
+`-D warnings` et tous les tests sur Linux, Windows et macOS avec Rust 1.96.
+Elle vérifie aussi la compilation avec Rust 1.89 sous Linux. Les deux tâches
+utilisent le `Cargo.lock` versionné.
 
 ## Docker
 
@@ -539,7 +554,9 @@ GEDCOM, lui, représente l'espace de travail actif et exclut la corbeille.
 
 La purge définitive est séparée de l'archivage. Elle exige que la ligne soit
 dans la corbeille, que sa révision soit exacte et que le mot `PURGER` soit
-saisi ; les dépendances structurelles restantes bloquent l'opération. Les
+saisi au moment d'accepter la proposition de purge (dans le navigateur,
+`/accepter <id> PURGER` dans le terminal, ou
+`genea proposal accept <id> --confirmation PURGER`) ; les dépendances structurelles restantes bloquent l'opération. Les
 liens de médias vers la cible sont retirés dans la même transaction. Les
 octets d'un média purgé sont supprimés lorsqu'aucun autre média ne partage la
 même empreinte ; un échec de suppression d'objet est journalisé dans l'audit
@@ -553,8 +570,9 @@ purge ne modifie ni les sauvegardes ni les exports déjà créés.
   (ADR 0007). Les imports de fichiers demandent leur propre confirmation.
   Le téléversement web d'images/PDF écrit d'abord les
   octets dans le magasin adressé par contenu, crée une proposition, puis
-  n'enregistre les métadonnées et le lien qu'après acceptation ; les blobs
-  rejetés ne sont pas encore nettoyés automatiquement.
+  n'enregistre les métadonnées et le lien qu'après acceptation ; les octets
+  d'une proposition rejetée sont supprimés, et `genea media-gc` nettoie les
+  fichiers orphelins restants.
 - L'orchestrateur consomme le streaming des fournisseurs qui le déclarent
   (`ai.streaming`) : les tours de conversation passent par `stream`, les
   deltas sont exposés via `Orchestrator::chat_streaming`. La CLI et l'onglet

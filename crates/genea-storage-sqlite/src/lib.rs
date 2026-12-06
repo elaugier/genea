@@ -9,7 +9,7 @@ use genea_storage_api::{
     WriteBatch,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 mod convert;
 mod search;
@@ -81,9 +81,13 @@ impl SqliteStore {
     {
         let connection = Arc::clone(&self.connection);
         tokio::task::spawn_blocking(move || {
+            // A panic in an earlier operation poisons the mutex, but not the
+            // connection: an interrupted transaction is rolled back when it
+            // is dropped during unwinding. Refusing every later call would
+            // turn one bug into a permanently unusable store.
             let mut guard = connection
                 .lock()
-                .map_err(|_| StorageError::backend("SQLite connection mutex poisoned"))?;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             operation(&mut guard)
         })
         .await
@@ -100,21 +104,25 @@ impl SqliteStore {
             )
             .map_err(convert::db_error)?;
 
-        let mut current: u32 = connection
-            .query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(convert::db_error)?;
-
+        let mut current: u32 = 0;
         for (version, sql) in MIGRATIONS {
-            if *version <= current {
-                continue;
-            }
+            // The decision "is this version applied?" is taken inside the
+            // write transaction: two processes migrating at once cannot both
+            // read "not applied" and replay the same script.
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(convert::db_error)?;
+            let applied: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                    params![version],
+                    |row| row.get(0),
+                )
+                .map_err(convert::db_error)?;
+            if applied {
+                current = *version;
+                continue;
+            }
             transaction.execute_batch(sql).map_err(convert::db_error)?;
             transaction
                 .execute(
@@ -144,8 +152,20 @@ fn configure(connection: &Connection, wal: bool) -> Result<()> {
         .pragma_update(None, "synchronous", "NORMAL")
         .map_err(convert::db_error)?;
     if wal {
-        let _: String = connection
+        let mode: String = connection
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .map_err(convert::db_error)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            // Network shares and read-only media refuse WAL; the store still
+            // works, but concurrent readers are no longer isolated from writers.
+            warn!(
+                mode,
+                "SQLite refused WAL journaling; continuing in another mode"
+            );
+        }
+        // Keep the `-wal` file from growing without bound.
+        connection
+            .pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)
             .map_err(convert::db_error)?;
     }
     Ok(())
@@ -183,6 +203,23 @@ impl GenealogyRepository for SqliteStore {
     async fn commit(&self, batch: WriteBatch) -> Result<usize> {
         let audit = batch.audit;
         let operations = batch.operations;
+        // "Audit in the same transaction" is a storage guarantee, not a
+        // caller convention: a mutation without any audit entry is refused.
+        if !operations.is_empty() && audit.is_empty() {
+            return Err(StorageError::invalid(
+                "a write batch must carry at least one audit entry",
+            ));
+        }
+        if let Some(entry) = audit
+            .iter()
+            .find(|entry| entry.actor.trim().is_empty() || entry.action.trim().is_empty())
+        {
+            return Err(StorageError::invalid(format!(
+                "audit entry for {} {} has no actor or action",
+                entry.entity_kind.as_str(),
+                entry.entity_id
+            )));
+        }
         self.call(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -239,12 +276,14 @@ impl GenealogyRepository for SqliteStore {
         let filter = filter.clone();
         self.call(move |connection| {
             let text = filter.text.as_deref().map(convert::normalize);
-            let text_pattern = text.as_ref().map(|value| format!("%{value}%"));
+            let text_pattern = text
+                .as_ref()
+                .map(|value| format!("%{}%", convert::escape_like(value)));
             let sex = filter.sex.as_ref().map(genea_domain::Sex::code);
             let where_clause = "WHERE (?1 IS NULL OR EXISTS (
                     SELECT 1 FROM person_names n
-                    WHERE n.person_id = p.id AND n.normalized LIKE ?1
-                ) OR p.search_text LIKE ?1)
+                    WHERE n.person_id = p.id AND n.normalized LIKE ?1 ESCAPE '\\'
+                ) OR p.search_text LIKE ?1 ESCAPE '\\')
                 AND (?2 IS NULL OR p.sex = ?2)
                 AND p.archived_at IS NULL";
             let total: u64 = connection
@@ -266,8 +305,8 @@ impl GenealogyRepository for SqliteStore {
                     params![
                         text_pattern,
                         sex,
-                        i64::from(page.limit),
-                        i64::from(page.offset)
+                        i64::from(page.limit()),
+                        i64::from(page.offset())
                     ],
                     |row| row.get::<_, String>(0),
                 )
@@ -317,15 +356,17 @@ impl GenealogyRepository for SqliteStore {
         let filter = filter.clone();
         self.call(move |connection| {
             let person = filter.person_id.map(|id| id.to_string());
-            let kind = filter.kind.clone();
+            let kind = filter.kind.as_ref().map(genea_domain::EventKind::code);
             let text = filter.text.as_deref().map(convert::normalize);
-            let pattern = text.as_ref().map(|value| format!("%{value}%"));
+            let pattern = text
+                .as_ref()
+                .map(|value| format!("%{}%", convert::escape_like(value)));
             let where_clause = "WHERE (?1 IS NULL OR EXISTS (
                     SELECT 1 FROM event_participants ep
                     WHERE ep.event_id = e.id AND ep.person_id = ?1
                 ))
                 AND (?2 IS NULL OR e.kind = ?2)
-                AND (?3 IS NULL OR e.search_text LIKE ?3)
+                AND (?3 IS NULL OR e.search_text LIKE ?3 ESCAPE '\\')
                 AND e.archived_at IS NULL
                 AND NOT EXISTS (
                     SELECT 1 FROM event_participants epa
@@ -352,8 +393,8 @@ impl GenealogyRepository for SqliteStore {
                         person,
                         kind,
                         pattern,
-                        i64::from(page.limit),
-                        i64::from(page.offset)
+                        i64::from(page.limit()),
+                        i64::from(page.offset())
                     ],
                     |row| row.get::<_, String>(0),
                 )
@@ -433,7 +474,7 @@ impl GenealogyRepository for SqliteStore {
                 .map_err(convert::db_error)?;
             let rows = statement
                 .query_map(
-                    params![i64::from(page.limit), i64::from(page.offset)],
+                    params![i64::from(page.limit()), i64::from(page.offset())],
                     |row| row.get::<_, String>(0),
                 )
                 .map_err(convert::db_error)?;
@@ -484,7 +525,7 @@ impl GenealogyRepository for SqliteStore {
                 .map_err(convert::db_error)?;
             let rows = statement
                 .query_map(
-                    params![person, i64::from(page.limit), i64::from(page.offset)],
+                    params![person, i64::from(page.limit()), i64::from(page.offset())],
                     |row| row.get::<_, String>(0),
                 )
                 .map_err(convert::db_error)?;
@@ -533,7 +574,7 @@ impl GenealogyRepository for SqliteStore {
                 .map_err(convert::db_error)?;
             let rows = statement
                 .query_map(
-                    params![i64::from(page.limit), i64::from(page.offset)],
+                    params![i64::from(page.limit()), i64::from(page.offset())],
                     |row| row.get::<_, String>(0),
                 )
                 .map_err(convert::db_error)?;
@@ -582,7 +623,7 @@ impl GenealogyRepository for SqliteStore {
                 .map_err(convert::db_error)?;
             let rows = statement
                 .query_map(
-                    params![i64::from(page.limit), i64::from(page.offset)],
+                    params![i64::from(page.limit()), i64::from(page.offset())],
                     |row| row.get::<_, String>(0),
                 )
                 .map_err(convert::db_error)?;
@@ -684,7 +725,7 @@ impl GenealogyRepository for SqliteStore {
                 .map_err(convert::db_error)?;
             let rows = statement
                 .query_map(
-                    params![i64::from(page.limit), i64::from(page.offset)],
+                    params![i64::from(page.limit()), i64::from(page.offset())],
                     |row| row.get::<_, String>(0),
                 )
                 .map_err(convert::db_error)?;
@@ -802,7 +843,7 @@ impl GenealogyRepository for SqliteStore {
                 .map_err(convert::db_error)?;
             let rows = statement
                 .query_map(
-                    params![i64::from(page.limit), i64::from(page.offset)],
+                    params![i64::from(page.limit()), i64::from(page.offset())],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
@@ -838,7 +879,9 @@ impl GenealogyRepository for SqliteStore {
                     title,
                     archived_at: convert::parse_time(&archived_at)?,
                     archive_reason,
-                    revision: u32::try_from(revision).unwrap_or(u32::MAX),
+                    revision: u32::try_from(revision).map_err(|_| {
+                        StorageError::invalid(format!("revision {revision} is out of range"))
+                    })?,
                 });
             }
             Ok(Page::new(items, total, page))
@@ -848,6 +891,10 @@ impl GenealogyRepository for SqliteStore {
 
     async fn snapshot(&self) -> Result<StoreSnapshot> {
         self.call(|connection| {
+            // One read transaction: the six lists describe the same instant
+            // even when another process writes in between.
+            let transaction = connection.transaction().map_err(convert::db_error)?;
+            let connection = &*transaction;
             Ok(StoreSnapshot {
                 people: convert::load_all_json(
                     connection,
@@ -879,6 +926,34 @@ impl GenealogyRepository for SqliteStore {
                     "SELECT payload FROM media ORDER BY created_at, id",
                     "media",
                 )?,
+                media_links: {
+                    let mut statement = connection
+                        .prepare(
+                            "SELECT media_id, target_kind, target_id FROM media_links
+                             ORDER BY media_id, target_kind, target_id",
+                        )
+                        .map_err(convert::db_error)?;
+                    let rows = statement
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        })
+                        .map_err(convert::db_error)?;
+                    let mut links = Vec::new();
+                    for row in rows {
+                        let (media_id, kind, id) = row.map_err(convert::db_error)?;
+                        links.push(genea_storage_api::MediaLink {
+                            media_id: genea_domain::MediaId::new(media_id)
+                                .map_err(|error| StorageError::invalid(error.to_string()))?,
+                            target: genea_domain::MediaTarget::from_parts(&kind, &id)
+                                .map_err(|error| StorageError::invalid(error.to_string()))?,
+                        });
+                    }
+                    links
+                },
             })
         })
         .await
@@ -962,6 +1037,19 @@ impl GenealogyRepository for SqliteStore {
                 media: 0,
                 schema_version: 0,
             };
+            // Contract: an uninitialised store reports schema version 0
+            // instead of failing on missing tables.
+            let initialised: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                                   WHERE type = 'table' AND name = 'schema_migrations')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(convert::db_error)?;
+            if !initialised {
+                return Ok(stats);
+            }
             stats.people = connection
                 .query_row(
                     "SELECT COUNT(*) FROM people WHERE archived_at IS NULL",
@@ -1052,7 +1140,17 @@ impl GenealogyRepository for SqliteStore {
                     destination.display()
                 )));
             }
-            let path = destination.to_string_lossy().to_string();
+            // A lossy conversion would make SQLite write to another file than
+            // the one checked above.
+            let path = destination
+                .to_str()
+                .ok_or_else(|| {
+                    StorageError::invalid(format!(
+                        "backup destination is not valid UTF-8: {}",
+                        destination.display()
+                    ))
+                })?
+                .to_owned();
             connection
                 .execute("VACUUM INTO ?1", params![path])
                 .map_err(convert::db_error)?;
@@ -1140,7 +1238,7 @@ impl ConversationStore for SqliteStore {
                 .map_err(convert::db_error)?;
             let rows = statement
                 .query_map(
-                    params![i64::from(page.limit), i64::from(page.offset)],
+                    params![i64::from(page.limit()), i64::from(page.offset())],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
@@ -1210,6 +1308,21 @@ impl ConversationStore for SqliteStore {
     async fn append_message(&self, message: &Message) -> Result<()> {
         let message = message.clone();
         self.call(move |connection| {
+            // Message and conversation timestamp are one atomic write.
+            let connection = connection.transaction().map_err(convert::db_error)?;
+            let known: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)",
+                    params![message.conversation_id],
+                    |row| row.get(0),
+                )
+                .map_err(convert::db_error)?;
+            if !known {
+                return Err(StorageError::not_found(
+                    "conversation",
+                    message.conversation_id,
+                ));
+            }
             connection
                 .execute(
                     "INSERT INTO messages(id, conversation_id, role, content, tool_calls,
@@ -1241,6 +1354,7 @@ impl ConversationStore for SqliteStore {
                     ],
                 )
                 .map_err(convert::db_error)?;
+            connection.commit().map_err(convert::db_error)?;
             Ok(())
         })
         .await
@@ -1271,8 +1385,8 @@ impl ConversationStore for SqliteStore {
                 .query_map(
                     params![
                         conversation_id,
-                        i64::from(page.limit),
-                        i64::from(page.offset)
+                        i64::from(page.limit()),
+                        i64::from(page.offset())
                     ],
                     convert::message_row,
                 )
@@ -1378,7 +1492,7 @@ impl ProposalStore for SqliteStore {
                 .map_err(convert::db_error)?;
             let rows = statement
                 .query_map(
-                    params![status, i64::from(page.limit), i64::from(page.offset)],
+                    params![status, i64::from(page.limit()), i64::from(page.offset())],
                     convert::proposal_row,
                 )
                 .map_err(convert::db_error)?;
@@ -1394,6 +1508,7 @@ impl ProposalStore for SqliteStore {
     async fn set_proposal_status(
         &self,
         id: &str,
+        expected: ProposalStatus,
         status: ProposalStatus,
         decided_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
@@ -1401,12 +1516,32 @@ impl ProposalStore for SqliteStore {
         self.call(move |connection| {
             let changed = connection
                 .execute(
-                    "UPDATE proposals SET status = ?2, decided_at = ?3 WHERE id = ?1",
-                    params![id, status.as_str(), convert::time_text(decided_at)],
+                    "UPDATE proposals SET status = ?2, decided_at = ?3
+                     WHERE id = ?1 AND status = ?4",
+                    params![
+                        id,
+                        status.as_str(),
+                        convert::time_text(decided_at),
+                        expected.as_str()
+                    ],
                 )
                 .map_err(convert::db_error)?;
             if changed == 0 {
-                return Err(StorageError::not_found("proposal", id));
+                let exists: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM proposals WHERE id = ?1)",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .map_err(convert::db_error)?;
+                return Err(if exists {
+                    StorageError::conflict(format!(
+                        "proposal {id} is no longer {}",
+                        expected.as_str()
+                    ))
+                } else {
+                    StorageError::not_found("proposal", id)
+                });
             }
             Ok(())
         })

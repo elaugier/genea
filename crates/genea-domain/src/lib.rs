@@ -92,3 +92,19 @@ pub(crate) fn validate_required_text(
     }
     Ok(trimmed.to_owned())
 }
+
+/// Validate a required single-line label (name, title, place, …). These
+/// values are written on one line by line-oriented exports such as GEDCOM, so
+/// line breaks and NUL are rejected at the source.
+pub(crate) fn validate_single_line(
+    field: &str,
+    value: &str,
+    max_len: usize,
+) -> Result<String, DomainError> {
+    if value.trim().contains(['\n', '\r', '\0']) {
+        return Err(DomainError::validation(format!(
+            "{field} must be a single line"
+        )));
+    }
+    validate_required_text(field, value, max_len)
+}

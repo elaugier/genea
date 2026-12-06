@@ -14,6 +14,53 @@ versions sémantiques une fois publié.
 - Chiffrement applicatif différé ; recommandation documentée de BitLocker/FileVault/LUKS.
 - Documentation utilisateur destinée à être versionnée puis publiée via GitHub Pages.
 
+### Corrigé (revue de code, lots 0 et 1)
+
+- Propositions : la décision est un compare-and-set (`pending → applying → accepted/failed`) pris **avant** la mutation ; deux approbations concurrentes n'appliquent plus deux fois la même mutation, une erreur transitoire remet la proposition en attente et l'erreur d'origine n'est plus masquée.
+- Purge : le mot `PURGER` contenu dans une proposition n'est plus pris en compte ; il doit être saisi à l'acceptation (navigateur, `/accepter <id> PURGER`, `genea proposal accept <id> --confirmation PURGER`).
+- Web : une mise à jour d'événement ou de relation qui omet un champ est refusée (400) au lieu d'effacer la valeur existante ; `null` reste la façon explicite d'effacer.
+- Médias : seuls JPEG, PNG, GIF, WebP et PDF confirmés par leur signature sont servis `inline` ; tout le reste est servi en `attachment`. Le type d'un média proposé est confronté aux octets à l'acceptation.
+- Garde web : `Origin` illisible refusé, schéma insensible à la casse, autorités strictes, toute adresse `127.0.0.0/8` reconnue, en-têtes de sécurité présents aussi sur les `403`.
+- IA : les redirections HTTP du fournisseur ne sont plus suivies ; une erreur de flux suivie d'une complétion est une erreur, plus de réponse « Aucune réponse générée. » fabriquée ; l'historique envoyé au modèle commence sur un tour utilisateur et écarte les échanges d'outils incomplets.
+- Extensions : environnement vidé puis réduit à une liste blanche (les clés d'API ne sont plus héritées) ; le point d'entrée n'est plus cherché dans `PATH`.
+- GEDCOM : `@@` est dé-échappé à l'import, les sauts de ligne ne peuvent plus forger d'enregistrement à l'export, `CONT` est un saut de ligne et `CONC` une concaténation brute ; les couples sont dédupliqués quel que soit l'ordre des conjoints.
+- Domaine : validation unique des dates (bornes, forme d'intervalle, ordre), appliquée aussi à la désérialisation ; identifiants revalidés à la désérialisation ; libellés d'une seule ligne ; `other:` n'est retiré qu'une fois ; « féminin » reconnu.
+- CLI : `launch` et les autres sous-commandes partagent le même fichier de configuration par défaut (`./genea.toml` s'il existe, sinon celui du dossier de données utilisateur) et le chemin chargé est affiché.
+- TUI : le terminal est restauré sur erreur et sur panique.
+- Web : `offset` réellement appliqué à la recherche de personnes et aux conversations ; libellé `create_media` ; reconnexion WebSocket avec temporisation croissante ; limites de taille de repli côté client.
+
+### Corrigé (revue de code, lot 2)
+
+- Propositions : une mutation structurellement invalide (personne sans nom, URL de source refusée, date impossible) est rejetée à la création au lieu d'échouer à l'acceptation ; une proposition au contenu illisible reste listée et rejetable sans masquer les autres.
+- Application : arêtes d'arbre vers un nœud absent filtrées, import JSON refusant les références vers la corbeille, titres et propositions normalisés à la mise à jour, messages d'erreur de stockage en français, horloge injectée utilisée par la démonstration.
+- Web : tour de chat annulé quand le client se déconnecte, conversation inconnue en 404, limiteur de débit par famille de routes avec compteur séparé pour les requêtes sans jeton.
+- Stockage : jokers `LIKE` échappés dans les filtres, instantané lu dans une transaction, `append_message` atomique avec `NotFound`, `stats()` sur base vierge, révisions hors bornes signalées, chemin de sauvegarde non UTF-8 refusé, normalisation de `İ`/`ẞ`, `fsync` des médias avant renommage.
+- IA : délai d'inactivité au lieu d'un délai total sur les flux, réassemblage des appels d'outils sans `index` ou avec `id` répété, arguments objet acceptés, identifiants d'appel uniques, bornes mémoire du décodeur, `confidence` hors bornes refusée, un seul tour à la fois par conversation, clé d'API masquée dans `Debug`, URL avec identifiants refusée, rappel dans le message système que les résultats d'outils sont des données.
+- Extensions : un délai dépassé arrête le processus et invalide l'hôte ; clés inconnues du manifeste refusées ; dépendances du crate réduites ; l'exemple `lifespan` signale un décès antérieur à la naissance.
+- CLI/TUI : `--nature` inconnue refusée, nom ambigu refusé dans la TUI, `/source` à plusieurs mots, `ext call` en échec quand l'outil signale une erreur, `.env` invalide non bloquant, `restore` par copie validée puis renommage atomique avec comparaison de chemins résolus.
+- GEDCOM : xrefs dupliqués ou vides en avertissement, total réel des avertissements, `FAMC`/`FAMS` pendants, lieux invalides et années à deux chiffres signalés, xrefs de famille réservés, événements et médias non exportés signalés, résolution des personnes en temps constant ; fichier JSON sans entité refusé.
+- Domaine : année à deux chiffres refusée dans les dates à barres obliques, `?` accepté sur un intervalle, relations typées limitées à deux participants, clé de stockage de média sans échappement de chemin.
+
+### Corrigé (revue de code, contrats de stockage et suites)
+
+- Stockage : la suppression physique n'est possible que sur une ligne archivée ; un lot de mutations sans entrée d'audit est refusé ; migrations décidées dans la transaction d'écriture ; refus du mode WAL signalé et taille du journal bornée ; un mutex empoisonné ne condamne plus le store ; type MIME validé avant l'écriture des octets.
+- Médias : les octets d'une proposition rejetée, en échec ou jamais créée sont supprimés ; nouvelle commande `genea media-gc [--apply]` pour les fichiers orphelins.
+- Propositions : un identifiant de personne ou de source inexistant est refusé à la création ; seuls les acteurs `user`, `web:*`, `ai:*` et `extension:*` peuvent proposer.
+- Arbre : unions et fratries suivies sur un seul pas (`depth` borne la filiation) ; détail d'une personne et chronologie exposent leurs totaux et les participants masqués.
+- Imports : `import gedcom --dry-run --skip-existing` annonce ce que l'import écrirait réellement ; l'aperçu JSON n'exige plus les octets d'un média qui sera ignoré.
+- Export GEDCOM : citations de relation écrites sur la famille qui porte la relation (ou signalées), index pour un export linéaire.
+- IA : résultats d'outils raccourcis pour tenir dans la fenêtre de contexte, reprise bornée sur 429/502/503/504 et connexion refusée, statut de toutes les propositions actualisé dans l'historique, résultat d'outil réduit à `summary` et `data`.
+- TUI/CLI : décompte de lignes fidèle au retour à la ligne par mots, échec d'ouverture du navigateur signalé sous macOS/Linux, test `.env` vérifiant l'absence du secret.
+- CI : actions épinglées par SHA, archive Zig vérifiée par SHA-256, vérification de la version minimale de Rust (1.89) et tests macOS.
+
+### Modifié
+
+- **Contrats de stockage** : `MediaStore::list_keys` (nouvelle méthode requise), `StoreSnapshot.media_links`, `EventFilter.kind` typé (`EventKind`), `PageRequest` à champs privés (`limit()`/`offset()`).
+- **Identifiants GEDCOM dérivés** : `gedcom-<xref>-<BALISE>-<n>`, `gedcom-r-<personne>-<personne>-<nature>` et `gedcom-a-<sujet>-<source>` remplacent `gedcom-e<n>`/`gedcom-r<n>`/`gedcom-a<n>`. Une base importée avec l'ancien schéma ne reconnaît pas les nouveaux identifiants : y réimporter le même fichier avec `--skip-existing` recréerait événements, relations et citations.
+- Nouveau statut de proposition `applying` (transitoire).
+- `ProposalView.mutation` devient optionnel dans l'API (`null` pour un contenu illisible).
+- L'export GEDCOM émet désormais un avertissement pour les médias et les événements qu'il ne peut pas écrire.
+
 ### Ajouté
 
 - Édition proposée puis confirmée pour personnes, événements, relations, sources, assertions et métadonnées de médias, avec révisions optimistes.

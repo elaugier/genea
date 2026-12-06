@@ -347,7 +347,7 @@ pub async fn run_repository_conformance(
         .list_events(
             &EventFilter {
                 person_id: Some(p3.clone()),
-                kind: Some("birth".to_owned()),
+                kind: Some(EventKind::Birth),
                 text: None,
             },
             PageRequest::default(),
@@ -414,13 +414,109 @@ pub async fn run_repository_conformance(
     ensure(stats.assertions == 1, "stats.assertions must be accurate")?;
     ensure(stats.media == 1, "stats.media must be accurate")?;
 
-    // The database must refuse to orphan a relationship participant.
-    let p1_revision = repo
+    // Physical deletion only applies to archived rows.
+    let purge_id = PersonId::new(format!("{namespace}-purge")).map_err(|e| e.to_string())?;
+    let mut purgeable = Person::new(
+        purge_id.clone(),
+        vec![PersonName::simple("Personne À Purger").map_err(|e| e.to_string())?],
+        None,
+        None,
+        now(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut insert_batch = WriteBatch::new();
+    insert_batch.push(WriteOp::InsertPerson(purgeable.clone()));
+    insert_batch.audit(audit(
+        "test",
+        "person.create",
+        EntityKind::Person,
+        purge_id.as_str(),
+    ));
+    repo.commit(insert_batch).await.map_err(|e| e.to_string())?;
+    let mut live_delete = WriteBatch::new();
+    live_delete.push(WriteOp::DeletePerson {
+        id: purge_id.clone(),
+        expected_revision: purgeable.revision,
+    });
+    live_delete.audit(audit(
+        "test",
+        "person.purge",
+        EntityKind::Person,
+        purge_id.as_str(),
+    ));
+    ensure(
+        repo.commit(live_delete)
+            .await
+            .is_err_and(|error| error.is_conflict()),
+        "deleting a row that was never archived must be a conflict",
+    )?;
+    ensure(
+        repo.get_person(&purge_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some(),
+        "a refused deletion must leave the row in place",
+    )?;
+    let live_revision = purgeable.revision;
+    purgeable.archived_at = Some(now());
+    purgeable.touch(now());
+    let mut archive_batch = WriteBatch::new();
+    archive_batch.push(WriteOp::UpdatePerson {
+        person: purgeable.clone(),
+        expected_revision: live_revision,
+    });
+    archive_batch.audit(audit(
+        "test",
+        "person.archive",
+        EntityKind::Person,
+        purge_id.as_str(),
+    ));
+    repo.commit(archive_batch)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut purge_batch = WriteBatch::new();
+    purge_batch.push(WriteOp::DeletePerson {
+        id: purge_id.clone(),
+        expected_revision: purgeable.revision,
+    });
+    purge_batch.audit(audit(
+        "test",
+        "person.purge",
+        EntityKind::Person,
+        purge_id.as_str(),
+    ));
+    repo.commit(purge_batch).await.map_err(|e| e.to_string())?;
+    ensure(
+        repo.get_person(&purge_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_none(),
+        "an archived row must be purged at its exact revision",
+    )?;
+
+    // The database must refuse to orphan a relationship participant, even
+    // once the person is in the trash.
+    let mut archived_p1 = repo
         .get_person(&p1)
         .await
         .map_err(|e| e.to_string())?
-        .map(|person| person.revision)
         .ok_or_else(|| "person p1 must exist before delete conformance".to_owned())?;
+    let p1_live_revision = archived_p1.revision;
+    archived_p1.archived_at = Some(now());
+    archived_p1.touch(now());
+    let p1_revision = archived_p1.revision;
+    let mut archive_p1 = WriteBatch::new();
+    archive_p1.push(WriteOp::UpdatePerson {
+        person: archived_p1,
+        expected_revision: p1_live_revision,
+    });
+    archive_p1.audit(audit(
+        "test",
+        "person.archive",
+        EntityKind::Person,
+        p1.as_str(),
+    ));
+    repo.commit(archive_p1).await.map_err(|e| e.to_string())?;
     let mut delete_batch = WriteBatch::new();
     delete_batch.push(WriteOp::DeletePerson {
         id: p1.clone(),
@@ -616,7 +712,12 @@ pub async fn run_proposal_conformance(store: &dyn ProposalStore, namespace: &str
     )?;
 
     store
-        .set_proposal_status(&id, ProposalStatus::Accepted, now())
+        .set_proposal_status(
+            &id,
+            ProposalStatus::Pending,
+            ProposalStatus::Accepted,
+            now(),
+        )
         .await
         .map_err(|e| e.to_string())?;
     ensure(
@@ -626,6 +727,18 @@ pub async fn run_proposal_conformance(store: &dyn ProposalStore, namespace: &str
             .map_err(|e| e.to_string())?
             .is_some_and(|value| value.status == ProposalStatus::Accepted),
         "proposal status update must persist",
+    )?;
+    ensure(
+        store
+            .set_proposal_status(
+                &id,
+                ProposalStatus::Pending,
+                ProposalStatus::Rejected,
+                now(),
+            )
+            .await
+            .is_err_and(|error| error.is_conflict()),
+        "a stale expected status must be a conflict",
     )?;
     Ok(())
 }
@@ -652,6 +765,14 @@ pub async fn run_media_conformance(store: &dyn MediaStore) -> CheckResult {
     ensure(
         store.exists(&stored.key).await.map_err(|e| e.to_string())?,
         "exists must report a stored object",
+    )?;
+    ensure(
+        store
+            .list_keys()
+            .await
+            .map_err(|e| e.to_string())?
+            .contains(&stored.key),
+        "list_keys must enumerate a stored object",
     )?;
 
     // Content addressing should deduplicate identical bytes.

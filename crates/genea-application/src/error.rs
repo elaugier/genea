@@ -30,6 +30,16 @@ pub enum ApplicationError {
 }
 
 impl ApplicationError {
+    /// Whether retrying the same operation later may succeed (backend or
+    /// file-system failure), as opposed to a rejection of the request itself.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(StorageError::Backend(_) | StorageError::Io(_)) | Self::Io(_)
+        )
+    }
+
     #[must_use]
     pub fn user_message(&self) -> String {
         match self {
@@ -37,7 +47,19 @@ impl ApplicationError {
             Self::Storage(StorageError::NotFound { kind, id }) => {
                 format!("{kind} introuvable : {id}")
             }
-            Self::Storage(error) => error.to_string(),
+            Self::Storage(StorageError::Conflict(_)) => {
+                "La donnée a été modifiée entre-temps ou existe déjà ; rechargez puis réessayez."
+                    .to_owned()
+            }
+            Self::Storage(StorageError::Backend(_) | StorageError::Io(_)) => {
+                "Le stockage est momentanément indisponible ; réessayez.".to_owned()
+            }
+            Self::Storage(StorageError::Unsupported(_)) => {
+                "Cette opération n'est pas prise en charge par le stockage configuré.".to_owned()
+            }
+            Self::Storage(StorageError::InvalidData(_) | StorageError::Serialization(_)) => {
+                "Une donnée enregistrée est illisible ; consultez le journal.".to_owned()
+            }
             Self::NotFound { kind, id } => format!("{kind} introuvable : {id}"),
             Self::InvalidInput(message) | Self::Conflict(message) => message.clone(),
             Self::ProposalNotPending(id) => {

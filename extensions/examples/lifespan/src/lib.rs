@@ -202,8 +202,29 @@ fn compute(arguments: &Value) -> Value {
         });
     };
 
-    let age_years = age_in_years(birth, death);
     let age_days = age_in_days(birth, death);
+    // A death before the birth is contradictory data, not an age of zero.
+    if raw_years(birth, death) < 0 || age_days.is_some_and(|days| days < 0) {
+        return json!({
+            "content": [{
+                "type": "text",
+                "text": format!(
+                    "{name} : dates incohérentes, le décès ({}) précède la naissance ({}).",
+                    format_date(death),
+                    format_date(birth)
+                ),
+            }],
+            "structured": {
+                "person_id": person_id,
+                "name": name,
+                "status": "inconsistent",
+                "birth": format_date(birth),
+                "death": format_date(death),
+            },
+            "is_error": true,
+        });
+    }
+    let age_years = raw_years(birth, death);
     let precision = if birth.month.is_some()
         && death.month.is_some()
         && birth.day.is_some()
@@ -289,7 +310,7 @@ fn format_date(date: DateParts) -> String {
     }
 }
 
-fn age_in_years(birth: DateParts, death: DateParts) -> i32 {
+fn raw_years(birth: DateParts, death: DateParts) -> i32 {
     let mut years = death.year - birth.year;
     if let (Some(birth_month), Some(death_month)) = (birth.month, death.month)
         && (death_month < birth_month
@@ -298,7 +319,7 @@ fn age_in_years(birth: DateParts, death: DateParts) -> i32 {
     {
         years -= 1;
     }
-    years.max(0)
+    years
 }
 
 fn age_in_days(birth: DateParts, death: DateParts) -> Option<i64> {

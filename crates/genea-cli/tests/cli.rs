@@ -220,7 +220,14 @@ paths = []
 
     let bundle = project.directory.path().join("support.json");
     project.run_ok(&["support-bundle", bundle.to_str().expect("bundle path")]);
-    assert!(bundle.is_file());
+    let text = std::fs::read_to_string(&bundle).expect("bundle");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("bundle json");
+    // The bundle names the variable, never its value.
+    assert_eq!(value["ai_config"]["api_key_env"], "GENEA_TEST_DOTENV_KEY");
+    assert!(
+        !text.contains("dotenv-test-value"),
+        "the secret read from .env must not leak into the support bundle"
+    );
 }
 
 #[test]

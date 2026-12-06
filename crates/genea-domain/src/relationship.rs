@@ -7,7 +7,7 @@ use crate::date::GenealogicalDate;
 use crate::error::DomainError;
 use crate::ids::{PersonId, RelationshipId};
 use crate::person::Metadata;
-use crate::{validate_metadata, validate_optional_text, validate_required_text};
+use crate::{validate_metadata, validate_optional_text, validate_single_line};
 
 /// The nature of a parent/child link. Links of different natures may coexist.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -82,7 +82,7 @@ impl RelationshipKind {
                 kind: parse_sibling(detail)?,
             },
             "other" => Self::Other {
-                label: validate_required_text("relationship label", detail, 100)?,
+                label: validate_single_line("relationship label", detail, 100)?,
             },
             _ => return Err(crate::error::unknown_value("relationship kind", code)),
         })
@@ -112,7 +112,7 @@ impl RelationshipKind {
                 kind: SiblingKind::Unknown,
             },
             other => Self::Other {
-                label: validate_required_text("relationship label", other, 100)?,
+                label: validate_single_line("relationship label", other, 100)?,
             },
         })
     }
@@ -151,7 +151,7 @@ fn parse_parent_child(code: &str) -> Result<ParentChildKind, DomainError> {
         "guardian" => ParentChildKind::Guardian,
         "unknown" => ParentChildKind::Unknown,
         other if other.starts_with("other:") => {
-            ParentChildKind::Other(other.trim_start_matches("other:").to_owned())
+            ParentChildKind::Other(other["other:".len()..].to_owned())
         }
         other => return Err(crate::error::unknown_value("parent/child kind", other)),
     })
@@ -188,7 +188,7 @@ fn parse_spousal(code: &str) -> Result<SpousalKind, DomainError> {
         "informal" => SpousalKind::Informal,
         "unknown" => SpousalKind::Unknown,
         other if other.starts_with("other:") => {
-            SpousalKind::Other(other.trim_start_matches("other:").to_owned())
+            SpousalKind::Other(other["other:".len()..].to_owned())
         }
         other => return Err(crate::error::unknown_value("spousal kind", other)),
     })
@@ -224,7 +224,7 @@ fn parse_sibling(code: &str) -> Result<SiblingKind, DomainError> {
         "step" => SiblingKind::Step,
         "unknown" => SiblingKind::Unknown,
         other if other.starts_with("other:") => {
-            SiblingKind::Other(other.trim_start_matches("other:").to_owned())
+            SiblingKind::Other(other["other:".len()..].to_owned())
         }
         other => return Err(crate::error::unknown_value("sibling kind", other)),
     })
@@ -270,9 +270,7 @@ impl RelationshipRole {
             "child" => Self::Child,
             "spouse" => Self::Spouse,
             "sibling" => Self::Sibling,
-            other if other.starts_with("other:") => {
-                Self::Other(other.trim_start_matches("other:").to_owned())
-            }
+            other if other.starts_with("other:") => Self::Other(other["other:".len()..].to_owned()),
             other => return Err(crate::error::unknown_value("relationship role", other)),
         })
     }
@@ -366,6 +364,13 @@ impl Relationship {
         for participant in &self.participants {
             *roles.entry(participant.role.clone()).or_insert(0_u32) += 1;
         }
+        // The typed kinds join exactly two people: every consumer (tree,
+        // exports) takes "the other participant" for granted.
+        if !matches!(self.kind, RelationshipKind::Other { .. }) && self.participants.len() != 2 {
+            return Err(DomainError::validation(
+                "this kind of relationship joins exactly two people",
+            ));
+        }
         match &self.kind {
             RelationshipKind::ParentChild { .. } => {
                 if roles.get(&RelationshipRole::Parent) != Some(&1)
@@ -391,15 +396,15 @@ impl Relationship {
                 }
             }
             RelationshipKind::Other { label } => {
-                validate_required_text("relationship label", label, 100)?;
+                validate_single_line("relationship label", label, 100)?;
             }
         }
 
         if let Some(date) = &self.start_date {
-            date.from.validate()?;
+            date.validate()?;
         }
         if let Some(date) = &self.end_date {
-            date.from.validate()?;
+            date.validate()?;
         }
         if let (Some(start), Some(end)) = (&self.start_date, &self.end_date)
             && start.sort_key() > end.sort_key()
@@ -510,5 +515,73 @@ mod tests {
             now(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_date_with_an_invalid_upper_bound_is_rejected() {
+        let valid = crate::CalendarDate::new(1900, None, None).expect("date");
+        let result = Relationship::new(
+            RelationshipId::new("r1").expect("id"),
+            RelationshipKind::ParentChild {
+                kind: ParentChildKind::Biological,
+            },
+            vec![
+                RelationshipParticipant::new(id("p1"), RelationshipRole::Parent),
+                RelationshipParticipant::new(id("p2"), RelationshipRole::Child),
+            ],
+            Some(crate::GenealogicalDate {
+                from: valid,
+                to: Some(crate::CalendarDate {
+                    year: 0,
+                    month: Some(13),
+                    day: Some(40),
+                }),
+                qualifier: crate::DateQualifier::Between,
+                original: None,
+            }),
+            None,
+            None,
+            now(),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_person_cannot_be_their_own_parent_and_extra_participants_are_refused() {
+        let own_parent = Relationship::new(
+            RelationshipId::new("r1").expect("id"),
+            RelationshipKind::ParentChild {
+                kind: ParentChildKind::Biological,
+            },
+            vec![
+                RelationshipParticipant::new(id("p1"), RelationshipRole::Parent),
+                RelationshipParticipant::new(id("p1"), RelationshipRole::Child),
+            ],
+            None,
+            None,
+            None,
+            now(),
+        );
+        assert!(own_parent.is_err());
+
+        let crowded = Relationship::new(
+            RelationshipId::new("r2").expect("id"),
+            RelationshipKind::Spousal {
+                kind: SpousalKind::Marriage,
+            },
+            vec![
+                RelationshipParticipant::new(id("p1"), RelationshipRole::Spouse),
+                RelationshipParticipant::new(id("p2"), RelationshipRole::Spouse),
+                RelationshipParticipant::new(
+                    id("p3"),
+                    RelationshipRole::Other("témoin".to_owned()),
+                ),
+            ],
+            None,
+            None,
+            None,
+            now(),
+        );
+        assert!(crowded.is_err());
     }
 }

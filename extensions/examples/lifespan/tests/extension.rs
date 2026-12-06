@@ -52,6 +52,8 @@ fn person_detail() -> PersonDetail {
     )
     .expect("person");
     PersonDetail {
+        events_total: 0,
+        relationships_total: 0,
         person,
         events: Vec::new(),
         relationships: Vec::new(),

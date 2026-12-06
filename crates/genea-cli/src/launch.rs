@@ -20,11 +20,13 @@ pub async fn run(explicit: Option<&Path>, web: bool, no_browser: bool, demo: boo
 
     let path = match explicit {
         Some(path) => path.to_path_buf(),
-        None => data_directory()?.join("genea.toml"),
+        None => crate::config::default_config_path()
+            .context("dossier de données utilisateur introuvable ; indiquez --config")?,
     };
     let path = std::path::absolute(path)?;
     Config::ensure_file(&path)?;
     let config = Config::load(&path)?;
+    eprintln!("Configuration : {}", path.display());
     if web || no_browser {
         return run_web(path, config, no_browser).await;
     }
@@ -176,7 +178,6 @@ async fn run_web(path: PathBuf, config: Config, no_browser: bool) -> Result<()> 
 
     let url = format!("http://{home}");
     println!("Genea est ouvert à l’adresse {url}");
-    println!("Configuration : {}", path.display());
     println!("Gardez cette fenêtre ouverte pendant votre utilisation de Genea.");
     if !no_browser && let Err(error) = open_browser(&url) {
         eprintln!(
@@ -190,22 +191,6 @@ async fn run_web(path: PathBuf, config: Config, no_browser: bool) -> Result<()> 
     }
 }
 
-fn data_directory() -> Result<PathBuf> {
-    #[cfg(windows)]
-    let path = std::env::var_os("LOCALAPPDATA").map(|home| PathBuf::from(home).join("Genea"));
-    #[cfg(target_os = "macos")]
-    let path = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Application Support/Genea"));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let path = std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| Path::new(value).is_absolute())
-        .map(|home| PathBuf::from(home).join("genea"))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/genea"))
-        });
-    path.context("dossier de données utilisateur introuvable ; indiquez --config")
-}
-
 fn open_browser(url: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     let program = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
@@ -214,12 +199,36 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     let program = "open";
     #[cfg(not(any(windows, target_os = "macos")))]
     let program = "xdg-open";
-    std::process::Command::new(program)
+    let mut child = std::process::Command::new(program)
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()?;
+    // `open` and `xdg-open` exit quickly and report failure through their
+    // status; wait briefly so the caller can show the URL to open by hand.
+    // `explorer.exe` returns a non-zero status even on success, so its status
+    // says nothing and is not consulted.
+    #[cfg(not(windows))]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        loop {
+            match child.try_wait()? {
+                Some(status) if status.success() => return Ok(()),
+                Some(status) => {
+                    return Err(std::io::Error::other(format!(
+                        "{program} a échoué ({status})"
+                    )));
+                }
+                None if std::time::Instant::now() >= deadline => break,
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
+    // Reap the child whenever it ends instead of leaving a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 

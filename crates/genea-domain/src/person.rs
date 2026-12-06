@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DomainError;
 use crate::ids::PersonId;
-use crate::{validate_metadata, validate_optional_text, validate_required_text};
+use crate::{validate_metadata, validate_optional_text, validate_single_line};
 
 /// Free-form metadata attached to entities. Keys are namespaced by
 /// convention (`gedcom.xref`, `import.batch`, ...), never used as invariants.
@@ -43,9 +43,7 @@ impl NameKind {
             "aka" => Self::AlsoKnownAs,
             "nickname" => Self::Nickname,
             "religious" => Self::Religious,
-            other if other.starts_with("other:") => {
-                Self::Other(other.trim_start_matches("other:").to_owned())
-            }
+            other if other.starts_with("other:") => Self::Other(other["other:".len()..].to_owned()),
             other => {
                 return Err(crate::error::unknown_value("name kind", other));
             }
@@ -67,7 +65,7 @@ impl PersonName {
         kind: NameKind,
         is_primary: bool,
     ) -> Result<Self, DomainError> {
-        let value = validate_required_text("name", &value.into(), 500)?;
+        let value = validate_single_line("name", &value.into(), 500)?;
         Ok(Self {
             value,
             kind,
@@ -106,9 +104,7 @@ impl Sex {
             "female" => Self::Female,
             "male" => Self::Male,
             "intersex" => Self::Intersex,
-            other if other.starts_with("other:") => {
-                Self::Other(other.trim_start_matches("other:").to_owned())
-            }
+            other if other.starts_with("other:") => Self::Other(other["other:".len()..].to_owned()),
             other => return Err(crate::error::unknown_value("sex", other)),
         })
     }
@@ -119,7 +115,7 @@ impl Sex {
             return Ok(None);
         }
         Ok(Some(match value.as_str() {
-            "f" | "femme" | "female" => Self::Female,
+            "f" | "femme" | "female" | "féminin" | "feminin" => Self::Female,
             "m" | "homme" | "male" | "masculin" => Self::Male,
             "i" | "intersexe" | "intersex" => Self::Intersex,
             "u" | "inconnu" | "unknown" | "non renseigné" => return Ok(None),
@@ -292,5 +288,15 @@ mod tests {
         .expect("valid");
         assert_eq!(person.names.len(), 3);
         assert_eq!(person.display_name(), "Marie Dupont");
+    }
+
+    #[test]
+    fn other_labels_survive_a_code_round_trip_even_when_they_repeat_the_prefix() {
+        let kind = NameKind::Other("other:foo".to_owned());
+        assert_eq!(NameKind::from_code(&kind.code()).expect("kind"), kind);
+        assert_eq!(
+            Sex::parse_user("Féminin").expect("sex"),
+            Sex::parse_user("femme").expect("sex")
+        );
     }
 }

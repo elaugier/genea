@@ -1191,3 +1191,472 @@ async fn purging_a_target_removes_media_links_without_deleting_the_media() {
         "bytes must survive because the media row itself was not purged"
     );
 }
+
+#[tokio::test]
+async fn concurrent_acceptances_apply_the_mutation_exactly_once() {
+    let harness = harness().await;
+    let proposal = harness
+        .application
+        .propose(
+            ProposedMutation::CreatePerson(NewPerson::simple("Unique Test").expect("name")),
+            None,
+            "Deux approbations simultanées.",
+            &Actor::new("user"),
+        )
+        .await
+        .expect("propose");
+    let actor = Actor::user();
+    let (first, second) = tokio::join!(
+        harness.application.accept_proposal(&proposal.id, &actor),
+        harness.application.accept_proposal(&proposal.id, &actor),
+    );
+    assert_eq!(
+        u8::from(first.is_ok()) + u8::from(second.is_ok()),
+        1,
+        "exactly one approval may win: {first:?} / {second:?}"
+    );
+    assert!(matches!(
+        first.and(second),
+        Err(genea_application::ApplicationError::ProposalNotPending(_))
+    ));
+    assert_eq!(harness.application.stats().await.expect("stats").people, 1);
+    let stored = harness
+        .application
+        .proposal(&proposal.id)
+        .await
+        .expect("proposal")
+        .expect("exists");
+    assert_eq!(stored.proposal.status, ProposalStatus::Accepted);
+}
+
+#[tokio::test]
+async fn purge_proposal_needs_the_confirmation_typed_at_acceptance() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let person = harness
+        .application
+        .create_person(NewPerson::simple("À Purger").expect("command"), &actor)
+        .await
+        .expect("create");
+    harness
+        .application
+        .archive_entity(
+            genea_application::ArchiveEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: person.revision,
+                reason: None,
+            },
+            &actor,
+        )
+        .await
+        .expect("archive");
+    let archived = harness
+        .application
+        .export()
+        .await
+        .expect("export")
+        .people
+        .into_iter()
+        .find(|candidate| candidate.id == person.id)
+        .expect("archived person");
+    let proposal = harness
+        .application
+        .propose(
+            ProposedMutation::PurgeEntity(genea_application::PurgeEntity {
+                kind: EntityKind::Person,
+                id: person.id.to_string(),
+                expected_revision: archived.revision,
+                confirmation: "PURGER".to_owned(),
+            }),
+            None,
+            "Purge proposée par un modèle.",
+            &Actor::ai("fake"),
+        )
+        .await
+        .expect("propose");
+
+    let refused = harness
+        .application
+        .accept_proposal(&proposal.id, &actor)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(genea_application::ApplicationError::InvalidInput(_))
+        ),
+        "the word stored in the payload must not confirm the purge: {refused:?}"
+    );
+    let stored = harness
+        .application
+        .proposal(&proposal.id)
+        .await
+        .expect("proposal")
+        .expect("exists");
+    assert_eq!(stored.proposal.status, ProposalStatus::Pending);
+    assert!(
+        harness
+            .application
+            .export()
+            .await
+            .expect("export")
+            .people
+            .iter()
+            .any(|candidate| candidate.id == person.id)
+    );
+
+    harness
+        .application
+        .accept_proposal_confirmed(&proposal.id, &actor, Some("PURGER"))
+        .await
+        .expect("confirmed purge");
+    assert!(
+        harness
+            .application
+            .export()
+            .await
+            .expect("export")
+            .people
+            .iter()
+            .all(|candidate| candidate.id != person.id)
+    );
+}
+
+#[tokio::test]
+async fn staged_media_with_a_type_contradicting_its_bytes_is_refused() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let person = harness
+        .application
+        .create_person(NewPerson::simple("Cible Média").expect("command"), &actor)
+        .await
+        .expect("create");
+    let bytes = b"<html><body>hameconnage</body></html>".to_vec();
+    let stored = harness
+        .media
+        .put(genea_storage_api::PutMedia {
+            file_name: "page.html".to_owned(),
+            mime_type: "text/html".to_owned(),
+            bytes,
+        })
+        .await
+        .expect("put");
+    for mime_type in ["text/html", "image/png"] {
+        let proposal = harness
+            .application
+            .propose(
+                ProposedMutation::CreateMedia(genea_application::StagedMedia {
+                    kind: genea_domain::MediaKind::Photograph,
+                    file_name: "page.html".to_owned(),
+                    mime_type: mime_type.to_owned(),
+                    storage_key: stored.key.clone(),
+                    content_hash: stored.content_hash.clone(),
+                    byte_size: stored.byte_size,
+                    caption: None,
+                    targets: vec![genea_domain::MediaTarget::Person(person.id.clone())],
+                }),
+                None,
+                "Média forgé.",
+                &Actor::ai("fake"),
+            )
+            .await
+            .expect("propose");
+        let result = harness
+            .application
+            .accept_proposal(&proposal.id, &actor)
+            .await;
+        assert!(result.is_err(), "{mime_type} must be refused");
+        let stored = harness
+            .application
+            .proposal(&proposal.id)
+            .await
+            .expect("proposal")
+            .expect("exists");
+        assert_eq!(stored.proposal.status, ProposalStatus::Failed);
+    }
+    assert_eq!(harness.application.stats().await.expect("stats").media, 0);
+}
+
+#[tokio::test]
+async fn an_unreadable_proposal_is_listed_and_can_be_rejected() {
+    use genea_storage_api::ProposalStore;
+
+    let harness = harness().await;
+    let valid = harness
+        .application
+        .propose(
+            ProposedMutation::CreatePerson(NewPerson::simple("Lisible").expect("name")),
+            None,
+            "Proposition normale.",
+            &Actor::new("user"),
+        )
+        .await
+        .expect("propose");
+    harness
+        .store
+        .save_proposal(&genea_storage_api::Proposal {
+            id: "ancienne".to_owned(),
+            conversation_id: None,
+            title: "Ancien schéma".to_owned(),
+            rationale: String::new(),
+            payload: serde_json::json!({"mutation": {"type": "variante_supprimee"}}),
+            status: ProposalStatus::Pending,
+            actor: "ai:fake".to_owned(),
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+        })
+        .await
+        .expect("save");
+
+    let listed = harness
+        .application
+        .list_proposals(Some(ProposalStatus::Pending))
+        .await
+        .expect("one unreadable payload must not hide the list");
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .any(|view| view.proposal.id == valid.id && view.mutation.is_some())
+    );
+    let unreadable = listed
+        .iter()
+        .find(|view| view.proposal.id == "ancienne")
+        .expect("unreadable proposal");
+    assert!(unreadable.mutation.is_none());
+    assert_eq!(unreadable.kind_code(), "unreadable");
+
+    assert!(
+        harness
+            .application
+            .accept_proposal("ancienne", &Actor::user())
+            .await
+            .is_err()
+    );
+    harness
+        .application
+        .reject_proposal("ancienne", &Actor::user())
+        .await
+        .expect("an unreadable proposal can still be rejected");
+}
+
+#[tokio::test]
+async fn a_structurally_invalid_mutation_is_not_stored_as_a_proposal() {
+    let harness = harness().await;
+    let result = harness
+        .application
+        .propose(
+            ProposedMutation::CreatePerson(NewPerson {
+                names: Vec::new(),
+                sex: None,
+                notes: None,
+            }),
+            None,
+            "Personne sans nom.",
+            &Actor::ai("fake"),
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(
+        harness
+            .application
+            .list_proposals(None)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn rejected_media_proposals_and_orphans_release_their_bytes() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let person = harness
+        .application
+        .create_person(NewPerson::simple("Cible").expect("command"), &actor)
+        .await
+        .expect("create");
+    let stage = |bytes: &'static [u8]| {
+        let media = harness.media.clone();
+        async move {
+            media
+                .put(genea_storage_api::PutMedia {
+                    file_name: "scan.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    bytes: bytes.to_vec(),
+                })
+                .await
+                .expect("put")
+        }
+    };
+    let staged = stage(b"\x89PNG\r\n\x1a\nrejete").await;
+    let orphan = stage(b"\x89PNG\r\n\x1a\norphelin").await;
+    let proposal = harness
+        .application
+        .propose(
+            ProposedMutation::CreateMedia(genea_application::StagedMedia {
+                kind: genea_domain::MediaKind::Photograph,
+                file_name: "scan.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                storage_key: staged.key.clone(),
+                content_hash: staged.content_hash.clone(),
+                byte_size: staged.byte_size,
+                caption: None,
+                targets: vec![genea_domain::MediaTarget::Person(person.id.clone())],
+            }),
+            None,
+            "Téléversement.",
+            &Actor::new("web:browser"),
+        )
+        .await
+        .expect("propose");
+
+    // While the proposal is open its bytes are referenced; the stray object is not.
+    let dry_run = harness
+        .application
+        .collect_media_garbage(false, &actor)
+        .await
+        .expect("dry run");
+    assert_eq!(dry_run.unreferenced, vec![orphan.key.clone()]);
+    assert_eq!(dry_run.deleted, 0);
+    assert!(harness.media.exists(&orphan.key).await.expect("exists"));
+
+    harness
+        .application
+        .reject_proposal(&proposal.id, &actor)
+        .await
+        .expect("reject");
+    assert!(
+        !harness.media.exists(&staged.key).await.expect("exists"),
+        "rejecting a media proposal must release its staged bytes"
+    );
+
+    let applied = harness
+        .application
+        .collect_media_garbage(true, &actor)
+        .await
+        .expect("gc");
+    assert_eq!(applied.deleted, 1);
+    assert!(!harness.media.exists(&orphan.key).await.expect("exists"));
+}
+
+#[tokio::test]
+async fn a_proposal_pointing_to_an_unknown_person_is_refused_at_creation() {
+    let harness = harness().await;
+    let known = harness
+        .application
+        .create_person(
+            NewPerson::simple("Connue").expect("command"),
+            &Actor::user(),
+        )
+        .await
+        .expect("create");
+    let mut command = genea_application::NewEvent::new(genea_domain::EventKind::Birth);
+    command.participants = vec![genea_domain::EventParticipant::new(
+        genea_domain::PersonId::new("fautedefrappe").expect("id"),
+        genea_domain::ParticipantRole::Subject,
+    )];
+    let refused = harness
+        .application
+        .propose(
+            ProposedMutation::CreateEvent(command.clone()),
+            None,
+            "Identifiant mal saisi.",
+            &Actor::new("web:browser"),
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(genea_application::ApplicationError::NotFound { .. })
+        ),
+        "{refused:?}"
+    );
+    command.participants[0].person_id = known.id;
+    harness
+        .application
+        .propose(
+            ProposedMutation::CreateEvent(command),
+            None,
+            "Identifiant correct.",
+            &Actor::new("web:browser"),
+        )
+        .await
+        .expect("propose");
+}
+
+#[tokio::test]
+async fn unions_are_followed_one_step_only_in_the_tree() {
+    let harness = harness().await;
+    let actor = Actor::user();
+    let mut ids = Vec::new();
+    for name in ["Racine", "Conjoint", "Autre Conjoint"] {
+        ids.push(
+            harness
+                .application
+                .create_person(NewPerson::simple(name).expect("command"), &actor)
+                .await
+                .expect("create")
+                .id,
+        );
+    }
+    for (left, right) in [(0, 1), (1, 2)] {
+        let mut command =
+            genea_application::NewRelationship::new(genea_domain::RelationshipKind::Spousal {
+                kind: genea_domain::SpousalKind::Marriage,
+            });
+        command.participants = vec![
+            genea_domain::RelationshipParticipant::new(
+                ids[left].clone(),
+                genea_domain::RelationshipRole::Spouse,
+            ),
+            genea_domain::RelationshipParticipant::new(
+                ids[right].clone(),
+                genea_domain::RelationshipRole::Spouse,
+            ),
+        ];
+        harness
+            .application
+            .create_relationship(command, &actor)
+            .await
+            .expect("relationship");
+    }
+    let tree = harness.application.tree(&ids[0], 1).await.expect("tree");
+    let names: Vec<_> = tree
+        .nodes
+        .iter()
+        .map(|node| node.person.name.as_str())
+        .collect();
+    assert!(names.contains(&"Conjoint"), "{names:?}");
+    assert!(
+        !names.contains(&"Autre Conjoint"),
+        "a spouse of a spouse is outside the requested tree: {names:?}"
+    );
+    assert!(
+        tree.edges.iter().all(|edge| {
+            tree.nodes.iter().any(|node| node.person.id == edge.from)
+                && tree.nodes.iter().any(|node| node.person.id == edge.to)
+        }),
+        "every edge joins two returned nodes"
+    );
+}
+
+#[tokio::test]
+async fn only_known_kinds_of_actors_may_author_a_proposal() {
+    let harness = harness().await;
+    let mutation = || ProposedMutation::CreatePerson(NewPerson::simple("Acteur").expect("name"));
+    for forged in ["user-approved:user:123", "admin", "ai:", ""] {
+        let result = harness
+            .application
+            .propose(mutation(), None, "Acteur forgé.", &Actor::new(forged))
+            .await;
+        assert!(result.is_err(), "{forged:?} must not author a proposal");
+    }
+    for accepted in [Actor::user(), Actor::ai("fake"), Actor::new("web:browser")] {
+        harness
+            .application
+            .propose(mutation(), None, "Acteur reconnu.", &accepted)
+            .await
+            .expect("propose");
+    }
+}

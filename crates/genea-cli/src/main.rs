@@ -47,7 +47,8 @@ use tracing_subscriber::EnvFilter;
     long_about = None
 )]
 struct Cli {
-    /// Fichier de configuration TOML (défaut : ./genea.toml s'il existe).
+    /// Fichier de configuration TOML (défaut : ./genea.toml s'il existe, sinon
+    /// celui du dossier de données utilisateur).
     #[arg(long, global = true, value_name = "FICHIER")]
     config: Option<PathBuf>,
     /// Sortie JSON lisible par une machine.
@@ -145,6 +146,12 @@ enum Command {
     },
     /// Sauvegarde cohérente de la base `SQLite`.
     Backup { destination: PathBuf },
+    /// Liste les fichiers médias que plus rien ne référence ; --apply les supprime.
+    MediaGc {
+        /// Supprime réellement les fichiers listés.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Restaure une sauvegarde `SQLite` après validation explicite.
     Restore {
         source: PathBuf,
@@ -285,7 +292,12 @@ enum ProposalCommand {
         status: Option<String>,
     },
     /// Accepte et applique une proposition.
-    Accept { id: String },
+    Accept {
+        id: String,
+        /// Mot de confirmation exigé pour accepter une purge définitive (PURGER).
+        #[arg(long)]
+        confirmation: Option<String>,
+    },
     /// Rejette une proposition.
     Reject { id: String },
 }
@@ -350,8 +362,12 @@ async fn main() -> Result<()> {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .try_init();
-    if Path::new(".env").is_file() {
-        dotenvy::from_path(".env").context("chargement de .env")?;
+    // A broken `.env` must not block every subcommand, `doctor` included:
+    // report it and continue with the existing environment.
+    if Path::new(".env").is_file()
+        && let Err(error) = dotenvy::from_path(".env")
+    {
+        eprintln!("Avertissement : .env ignoré ({error}).");
     }
     run(cli).await
 }
@@ -437,6 +453,32 @@ async fn run(cli: Cli) -> Result<()> {
             let config = Config::load_optional(cli.config.as_deref())?;
             let runtime = Runtime::build(&config).await?;
             cmd_import(&runtime, command, json_output).await
+        }
+        Command::MediaGc { apply } => {
+            let config = Config::load_optional(cli.config.as_deref())?;
+            let runtime = Runtime::build(&config).await?;
+            let report = runtime
+                .application
+                .collect_media_garbage(apply, &Actor::user())
+                .await?;
+            if json_output {
+                print_json(&json!({"apply": apply, "report": report}))?;
+            } else if report.unreferenced.is_empty() {
+                println!("Aucun fichier média orphelin.");
+            } else {
+                for key in &report.unreferenced {
+                    println!("{key}");
+                }
+                if apply {
+                    println!("{} fichier(s) orphelin(s) supprimé(s).", report.deleted);
+                } else {
+                    println!(
+                        "{} fichier(s) orphelin(s) ; relancez avec --apply pour les supprimer.",
+                        report.unreferenced.len()
+                    );
+                }
+            }
+            Ok(())
         }
         Command::Backup { destination } => {
             let config = Config::load_optional(cli.config.as_deref())?;
@@ -611,54 +653,39 @@ async fn cmd_restore(config: &Config, source: &Path, yes: bool, json_output: boo
         );
     }
     let target = config.storage.database.clone();
-    if source == target {
+    // Compare resolved paths: `./data/genea.db` and `data/genea.db` are the
+    // same file, and restoring a database over itself would destroy it.
+    if let (Ok(resolved_source), Ok(resolved_target)) = (
+        std::fs::canonicalize(source),
+        std::fs::canonicalize(&target),
+    ) && resolved_source == resolved_target
+    {
         bail!("la sauvegarde et la base cible sont le même fichier");
     }
-    let schema_version = validate_restore_source(source).await?;
+    if !source.is_file() {
+        bail!("sauvegarde introuvable : {}", source.display());
+    }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-
-    let mut safety_backup = None;
-    if target.exists() {
-        let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
-        let file_name = target.file_name().map_or_else(
+    // Stage a private copy next to the target, validate that exact copy, and
+    // only then swap it in with an atomic rename: the validated file is the
+    // restored file, and an interruption never leaves a truncated database.
+    let staged = target.with_file_name(format!(
+        "{}.restore-{}.tmp",
+        target.file_name().map_or_else(
             || "genea.db".to_owned(),
             |name| name.to_string_lossy().into_owned(),
-        );
-        let safety = target.with_file_name(format!("{file_name}.pre-restore-{stamp}.bak"));
-        if safety.exists() {
-            bail!(
-                "la sauvegarde de sécurité existe déjà : {}",
-                safety.display()
-            );
-        }
-        let current = SqliteStore::open(&target).context("ouverture de la base courante")?;
-        current.backup_to(&safety).await?;
-        safety_backup = Some(safety);
+        ),
+        std::process::id()
+    ));
+    std::fs::copy(source, &staged)
+        .with_context(|| format!("copie de {} vers {}", source.display(), staged.display()))?;
+    let outcome = restore_staged(&target, &staged).await;
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&staged);
     }
-
-    // A stale WAL/SHM pair must never be replayed over the restored file.
-    for suffix in ["wal", "shm"] {
-        let sidecar = target.with_file_name(format!(
-            "{}-{suffix}",
-            target.file_name().map_or_else(
-                || "genea.db".to_owned(),
-                |name| name.to_string_lossy().into_owned(),
-            )
-        ));
-        if sidecar.exists() {
-            std::fs::remove_file(&sidecar)
-                .with_context(|| format!("suppression de {}", sidecar.display()))?;
-        }
-    }
-    std::fs::copy(source, &target).with_context(|| {
-        format!(
-            "restauration de {} vers {}",
-            source.display(),
-            target.display()
-        )
-    })?;
+    let (schema_version, safety_backup) = outcome?;
 
     if json_output {
         print_json(&json!({
@@ -678,6 +705,52 @@ async fn cmd_restore(config: &Config, source: &Path, yes: bool, json_output: boo
         }
     }
     Ok(())
+}
+
+async fn restore_staged(target: &Path, staged: &Path) -> Result<(u32, Option<PathBuf>)> {
+    let schema_version = validate_restore_source(staged).await?;
+
+    let mut safety_backup = None;
+    if target.exists() {
+        let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+        let file_name = target.file_name().map_or_else(
+            || "genea.db".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let safety = target.with_file_name(format!("{file_name}.pre-restore-{stamp}.bak"));
+        if safety.exists() {
+            bail!(
+                "la sauvegarde de sécurité existe déjà : {}",
+                safety.display()
+            );
+        }
+        let current = SqliteStore::open(target).context("ouverture de la base courante")?;
+        current.backup_to(&safety).await?;
+        safety_backup = Some(safety);
+    }
+
+    // A stale WAL/SHM pair must never be replayed over the restored file.
+    for suffix in ["wal", "shm"] {
+        let sidecar = target.with_file_name(format!(
+            "{}-{suffix}",
+            target.file_name().map_or_else(
+                || "genea.db".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        ));
+        if sidecar.exists() {
+            std::fs::remove_file(&sidecar)
+                .with_context(|| format!("suppression de {}", sidecar.display()))?;
+        }
+    }
+    std::fs::rename(staged, target).with_context(|| {
+        format!(
+            "restauration de {} vers {}",
+            staged.display(),
+            target.display()
+        )
+    })?;
+    Ok((schema_version, safety_backup))
 }
 
 async fn cmd_support_bundle(config: &Config, destination: &Path, json_output: bool) -> Result<()> {
@@ -1125,10 +1198,10 @@ async fn cmd_proposals(
             }
             Ok(())
         }
-        ProposalCommand::Accept { id } => {
+        ProposalCommand::Accept { id, confirmation } => {
             runtime
                 .application
-                .accept_proposal(&id, &Actor::user())
+                .accept_proposal_confirmed(&id, &Actor::user(), confirmation.as_deref())
                 .await?;
             if json_output {
                 print_json(&json!({"accepted": id}))?;
@@ -1241,14 +1314,32 @@ async fn cmd_import(runtime: &Runtime, command: ImportCommand, json_output: bool
                 .gedcom_preview(&text, &import_name)
                 .context("analyse du fichier GEDCOM")?;
             if dry_run {
+                // Same plan as the real import, so `--skip-existing` is
+                // reflected in what the simulation announces.
+                let plan = runtime
+                    .application
+                    .gedcom_import_plan(&parsed, skip_existing)
+                    .await
+                    .context("simulation de l'import GEDCOM")?;
                 if json_output {
                     print_json(&json!({
                         "dry_run": true,
                         "stats": parsed.stats,
+                        "would_import": plan.imported,
+                        "skipped_existing": plan.skipped_existing,
                         "warnings": parsed.warnings,
                     }))?;
                 } else {
                     print_gedcom_stats(&parsed.stats, &parsed.warnings);
+                    println!(
+                        "Seraient importés : {} personnes, {} événements, {} relations, {} sources, {} assertions ({} déjà présents ignorés).",
+                        plan.imported.people,
+                        plan.imported.events,
+                        plan.imported.relationships,
+                        plan.imported.sources,
+                        plan.imported.assertions,
+                        plan.skipped_existing
+                    );
                     println!("Simulation : aucune donnée n'a été écrite.");
                 }
                 return Ok(());
@@ -1490,10 +1581,14 @@ async fn cmd_ext(config: &Config, command: ExtCommand, json_output: bool) -> Res
                 print_json(&json!({
                     "extension": info.extension,
                     "tool": args.tool,
+                    "is_error": result.is_error,
                     "result": result,
                 }))?;
             } else {
                 println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+            if result.is_error {
+                bail!("l'outil {} a signalé une erreur", args.tool);
             }
             Ok(())
         }
@@ -1714,16 +1809,22 @@ fn relationship_kind(
     kind: &str,
     nature: Option<&str>,
 ) -> Result<(RelationshipKind, RelationshipRole, RelationshipRole)> {
-    let nature = nature.unwrap_or_default().to_lowercase();
+    let nature = nature.unwrap_or_default().trim().to_lowercase();
+    // A misspelt nature must be an error, never a silent default.
+    let unknown =
+        |accepted: &str| anyhow::anyhow!("nature inconnue « {nature} » : utilisez {accepted}");
     Ok(match kind.to_lowercase().as_str() {
         "parent" | "parent_child" | "filiation" => (
             RelationshipKind::ParentChild {
                 kind: match nature.as_str() {
+                    "" | "biologique" | "biological" => ParentChildKind::Biological,
                     "adoptive" | "adoptif" => ParentChildKind::Adoptive,
                     "step" | "belle" => ParentChildKind::Step,
                     "tuteur" | "guardian" => ParentChildKind::Guardian,
                     "inconnu" | "unknown" => ParentChildKind::Unknown,
-                    _ => ParentChildKind::Biological,
+                    _ => {
+                        return Err(unknown("biologique, adoptive, step, tuteur ou inconnu"));
+                    }
                 },
             },
             RelationshipRole::Parent,
@@ -1734,9 +1835,12 @@ fn relationship_kind(
                 kind: match nature.as_str() {
                     "civil" | "civil_union" => SpousalKind::CivilUnion,
                     "partenariat" | "partnership" => SpousalKind::Partnership,
+                    "" | "mariage" | "marriage" => SpousalKind::Marriage,
                     "libre" | "informal" => SpousalKind::Informal,
                     "inconnu" | "unknown" => SpousalKind::Unknown,
-                    _ => SpousalKind::Marriage,
+                    _ => {
+                        return Err(unknown("mariage, civil, partenariat, libre ou inconnu"));
+                    }
                 },
             },
             RelationshipRole::Spouse,
@@ -1747,9 +1851,10 @@ fn relationship_kind(
                 kind: match nature.as_str() {
                     "demi" | "half" => SiblingKind::Half,
                     "adoptive" => SiblingKind::Adoptive,
+                    "" | "germains" | "full" => SiblingKind::Full,
                     "step" | "belle" => SiblingKind::Step,
                     "inconnu" | "unknown" => SiblingKind::Unknown,
-                    _ => SiblingKind::Full,
+                    _ => return Err(unknown("germains, demi, adoptive, step ou inconnu")),
                 },
             },
             RelationshipRole::Sibling,
@@ -1862,7 +1967,7 @@ fn print_proposal(view: &ProposalView) {
         "  id : {} · acteur : {} · mutation : {}",
         view.proposal.id,
         view.proposal.actor,
-        view.mutation.kind_code()
+        view.kind_code()
     );
     if !view.proposal.rationale.is_empty() {
         println!("  {}", view.proposal.rationale);

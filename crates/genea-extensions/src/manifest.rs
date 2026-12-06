@@ -79,6 +79,7 @@ struct RawManifest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawExtension {
     id: String,
     name: String,
@@ -152,26 +153,15 @@ impl ExtensionManifest {
 
     /// Resolves the entrypoint to an existing executable path.
     ///
-    /// Resolution order for a bare command name: manifest directory, then
-    /// `PATH`. Paths containing separators are relative to the manifest
-    /// directory. Manifests may not contain absolute paths or `..` escapes;
-    /// an explicit override is available for development and tests.
+    /// The entrypoint is always resolved inside the manifest directory, never
+    /// through `PATH`: a manifest must not be able to run an arbitrary
+    /// installed program. Manifests may not contain absolute paths or `..`
+    /// escapes; an explicit override is available for development and tests.
     pub fn resolve_entrypoint(&self) -> Result<PathBuf, ExtensionError> {
-        let entrypoint = Path::new(&self.entrypoint);
-        let mut candidates = Vec::new();
-        if entrypoint.components().count() > 1 {
-            candidates.push(self.manifest_dir.join(entrypoint));
-            candidates.push(self.manifest_dir.join(with_exe_suffix(&self.entrypoint)));
-        } else {
-            candidates.push(self.manifest_dir.join(&self.entrypoint));
-            candidates.push(self.manifest_dir.join(with_exe_suffix(&self.entrypoint)));
-            if let Some(path) = std::env::var_os("PATH") {
-                for directory in std::env::split_paths(&path) {
-                    candidates.push(directory.join(&self.entrypoint));
-                    candidates.push(directory.join(with_exe_suffix(&self.entrypoint)));
-                }
-            }
-        }
+        let candidates = [
+            self.manifest_dir.join(&self.entrypoint),
+            self.manifest_dir.join(with_exe_suffix(&self.entrypoint)),
+        ];
         candidates
             .into_iter()
             .find(|candidate| candidate.is_file())
@@ -364,5 +354,22 @@ permissions = ["person:read", "event:read"]
                 .to_string()
                 .contains(&directory.path().display().to_string())
         );
+    }
+
+    #[test]
+    fn rejects_a_misspelt_key_instead_of_loading_without_permissions() {
+        let text = VALID.replace("permissions =", "permission =");
+        assert!(ExtensionManifest::parse(&text, ".").is_err());
+    }
+
+    #[test]
+    fn the_entrypoint_is_never_resolved_through_path() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        // A program that certainly exists on PATH, but not in the manifest
+        // directory: it must not be found.
+        let program = if cfg!(windows) { "cmd" } else { "sh" };
+        let text = VALID.replace("genea-extension-lifespan", program);
+        let manifest = ExtensionManifest::parse(&text, directory.path()).expect("manifest");
+        assert!(manifest.resolve_entrypoint().is_err());
     }
 }

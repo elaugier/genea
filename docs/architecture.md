@@ -168,9 +168,16 @@ matérialiser la corbeille sans casser les clés étrangères.
 - SQLite est configuré en WAL, `foreign_keys = ON`, `synchronous = NORMAL`.
 - Chaque entité porte une `revision` monotone. Les mises à jour fournissent
   `expected_revision` ; une valeur obsolète renvoie un conflit.
+- Le stockage refuse un lot de mutations sans entrée d'audit, et refuse de
+  supprimer physiquement une ligne qui n'est pas archivée : ces deux garanties
+  ne dépendent pas du service appelant.
+- Les propositions gardent leur `conversation_id` après suppression de la
+  conversation : la piste de revue survit à l'historique de discussion, la
+  colonne n'a donc volontairement pas de clé étrangère.
 - La suppression ordinaire est un archivage logique audité. La purge physique
   est séparée : elle exige une entité déjà archivée, la révision exacte, la
-  confirmation textuelle `PURGER` et l'absence de dépendances structurelles.
+  confirmation textuelle `PURGER` (saisie à l'acceptation lorsqu'il s'agit
+  d'une proposition) et l'absence de dépendances structurelles.
   Les liens de médias pointant vers la cible purgée sont retirés dans la même
   transaction.
 
@@ -213,8 +220,9 @@ ou assertion sont des lignes de `media_links`.
 L'import GEDCOM 5.x est un adaptateur d'entrée de la CLI. Il analyse le fichier
 hors de la base, construit un `WriteBatch` et l'écrit en une seule transaction
 atomique, avec une entrée d'audit `import:gedcom` par entité. Les identifiants
-sont déterministes (`gedcom-<xref>`, puis `gedcom-e<n>`, `gedcom-r<n>` et
-`gedcom-a<n>`), `--dry-run` affiche l'analyse sans écrire et
+sont déterministes et dérivés du contenu (`gedcom-<xref>`, puis
+`gedcom-<xref>-<BALISE>-<n>`, `gedcom-r-<personne>-<personne>-<nature>` et
+`gedcom-a-<sujet>-<source>`), `--dry-run` affiche l'analyse sans écrire et
 `--skip-existing` ignore les enregistrements déjà présents.
 
 L'export produit du GEDCOM 5.5.1 pour l'espace de travail actif — la
@@ -269,8 +277,9 @@ Le processus hôte :
 
 1. lit et valide le manifeste (données, jamais exécutées) ;
 2. exige une décision de confiance explicite ;
-3. résout un point d'entrée relatif au manifeste, ou un nom trouvé dans `PATH` ;
-4. lance le processus avec `kill_on_drop(true)` ;
+3. résout un point d'entrée relatif au manifeste, jamais via `PATH` ;
+4. lance le processus avec un environnement réduit (sans les secrets de
+   l'hôte) et `kill_on_drop(true)` ;
 5. échange du JSON-RPC 2.0 délimité par des nouvelles lignes sur stdio ;
 6. impose un délai d'attente par requête (10 s par défaut) ;
 7. vérifie les permissions déclarées avant de transmettre des données.

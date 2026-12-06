@@ -583,3 +583,72 @@ async fn providers_without_streaming_fall_back_to_generate() {
         outcome.reply
     );
 }
+
+/// A provider whose stream reports an error and then a (useless) completion,
+/// as the `OpenAI` adapter does when tool-call arguments are not valid JSON.
+struct FailingStream {
+    capabilities: ModelCapabilities,
+}
+
+#[async_trait]
+impl ModelProvider for FailingStream {
+    fn id(&self) -> &'static str {
+        "fake-failing-stream"
+    }
+
+    fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    async fn generate(&self, _request: GenerateRequest) -> AiResult<GenerateResponse> {
+        Err(AiError::Unsupported("stream only".to_owned()))
+    }
+
+    async fn stream(&self, _request: GenerateRequest) -> AiResult<EventStream> {
+        let events = vec![
+            genea_ai_api::StreamEvent::Error {
+                message: "arguments d'outil illisibles".to_owned(),
+            },
+            genea_ai_api::StreamEvent::Completed {
+                response: GenerateResponse {
+                    message: genea_ai_api::ChatMessage::assistant(""),
+                    usage: genea_ai_api::Usage::default(),
+                    finish_reason: genea_ai_api::FinishReason::Stop,
+                },
+            },
+        ];
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn a_stream_error_before_completion_fails_the_turn() {
+    let harness = harness().await;
+    let mut capabilities = FakeProvider::new().capabilities().clone();
+    capabilities.streaming = true;
+    let orchestrator = Orchestrator::new(
+        harness.application.clone(),
+        Arc::new(FailingStream { capabilities }),
+    );
+    let conversation = harness
+        .application
+        .start_conversation("Test")
+        .await
+        .expect("conversation");
+    let error = orchestrator
+        .chat(Some(&conversation.id), "Ajoute Jean Dupont")
+        .await
+        .expect_err("the model failure must surface");
+    assert!(error.to_string().contains("illisibles"), "{error}");
+    let history = harness
+        .application
+        .conversation_messages(&conversation.id)
+        .await
+        .expect("history");
+    assert!(
+        history
+            .iter()
+            .all(|message| message.role != genea_storage_api::MessageRole::Assistant),
+        "no fabricated assistant reply may be stored"
+    );
+}

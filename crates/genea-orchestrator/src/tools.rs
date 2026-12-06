@@ -57,11 +57,11 @@ impl ToolOutcome {
     /// JSON document sent back to the model as a tool result.
     #[must_use]
     pub fn to_result_json(&self) -> Value {
-        serde_json::to_value(self).unwrap_or_else(|_| {
-            json!({
-                "summary": self.summary,
-                "data": self.data,
-            })
+        // The model needs the summary and the data (which already carry the
+        // proposal id and status), not the full proposal payload.
+        json!({
+            "summary": self.summary,
+            "data": self.data,
         })
     }
 }
@@ -320,7 +320,7 @@ fn tool_spec(kind: BuiltinKind) -> ToolSpec {
             }),
         ),
         BuiltinKind::EventCreate => (
-            "Propose un événement (naissance, mariage, décès...). Crée une proposition à confirmer.",
+            "Propose un événement (naissance, mariage, décès...). Au moins un participant est requis, via participant_ids ou participants. Crée une proposition à confirmer.",
             json!({
                 "type": "object",
                 "properties": {
@@ -659,10 +659,18 @@ async fn source_attach(context: &ToolContext<'_>, arguments: &Value) -> ToolResu
         Some(value) => AssertionStatus::parse_user(&value)?,
         None => AssertionStatus::Uncertain,
     };
-    let confidence = arguments
-        .get("confidence")
-        .and_then(Value::as_u64)
-        .map(|value| u8::try_from(value).unwrap_or(100));
+    let confidence = match arguments.get("confidence") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .filter(|value| (1..=100).contains(value))
+                .ok_or_else(|| {
+                    ToolError::invalid("source.attach", "confidence doit être un entier de 1 à 100")
+                })?,
+        ),
+    };
 
     if context
         .application
@@ -827,7 +835,7 @@ async fn resolve_person_reference(context: &ToolContext<'_>, id: PersonId) -> To
             return Ok(person);
         }
         let explanation = match status {
-            ProposalStatus::Pending => {
+            ProposalStatus::Pending | ProposalStatus::Applying => {
                 "la proposition de création attend une décision dans Genea (/accepter dans le terminal ou le bouton Accepter dans le navigateur). Demande à l’utilisateur de l’accepter, puis reprends au prochain message"
             }
             ProposalStatus::Accepted => {

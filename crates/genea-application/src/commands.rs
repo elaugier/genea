@@ -233,16 +233,21 @@ pub struct RestoreEntity {
     pub expected_revision: u32,
 }
 
-/// Irreversible physical deletion of an already archived entity. The exact
-/// confirmation word is part of the command so a proposal cannot become a
-/// purge merely by being edited or accepted accidentally.
+/// Irreversible physical deletion of an already archived entity. Direct
+/// callers pass the confirmation word typed by the human. When the purge is a
+/// proposal, the stored `confirmation` is never trusted: the approver must
+/// type the word again at acceptance (`Application::accept_proposal_confirmed`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgeEntity {
     pub kind: EntityKind,
     pub id: String,
     pub expected_revision: u32,
+    #[serde(default)]
     pub confirmation: String,
 }
+
+/// Word a human must type to confirm a physical purge.
+pub const PURGE_CONFIRMATION: &str = "PURGER";
 
 /// A mutation proposed by the AI (or an extension) and subject to explicit
 /// human confirmation before it reaches application services.

@@ -9,6 +9,8 @@ use crate::page::{Page, PageRequest};
 #[serde(rename_all = "snake_case")]
 pub enum ProposalStatus {
     Pending,
+    /// Claimed by one approver; the mutation is being applied.
+    Applying,
     Accepted,
     Rejected,
     Failed,
@@ -19,6 +21,7 @@ impl ProposalStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Applying => "applying",
             Self::Accepted => "accepted",
             Self::Rejected => "rejected",
             Self::Failed => "failed",
@@ -28,6 +31,7 @@ impl ProposalStatus {
     pub fn from_code(code: &str) -> Result<Self> {
         Ok(match code {
             "pending" => Self::Pending,
+            "applying" => Self::Applying,
             "accepted" => Self::Accepted,
             "rejected" => Self::Rejected,
             "failed" => Self::Failed,
@@ -65,9 +69,13 @@ pub trait ProposalStore: Send + Sync {
         status: Option<ProposalStatus>,
         page: PageRequest,
     ) -> Result<Page<Proposal>>;
+    /// Compare-and-set transition: succeeds only while the stored status is
+    /// still `expected`, and returns `Conflict` otherwise, so two concurrent
+    /// decisions cannot both win.
     async fn set_proposal_status(
         &self,
         id: &str,
+        expected: ProposalStatus,
         status: ProposalStatus,
         decided_at: DateTime<Utc>,
     ) -> Result<()>;

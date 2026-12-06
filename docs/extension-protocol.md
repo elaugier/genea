@@ -45,10 +45,15 @@ Champs obligatoires : `id`, `name`, `version`, `protocol_version`,
 - `protocol_version` : doit valoir `1`. Une version future est refusée, pas
   interprétée approximativement.
 - `entrypoint` : non vide, sans caractère de contrôle, **pas de chemin
-  absolu**, **pas de composant `..`**. Un chemin relatif est résolu depuis le
-  répertoire du manifeste ; un nom simple est cherché d'abord dans ce
-  répertoire, puis dans `PATH`. Le suffixe d'exécutable de la plateforme
-  (`.exe` sous Windows) est essayé automatiquement.
+  absolu**, **pas de composant `..`**. Le chemin est toujours résolu depuis le
+  répertoire du manifeste, jamais via `PATH` : un manifeste ne peut pas faire
+  exécuter un programme installé ailleurs. Le suffixe d'exécutable de la
+  plateforme (`.exe` sous Windows) est essayé automatiquement. En
+  développement, `--entrypoint` désigne explicitement un autre binaire.
+- Environnement : le processus démarre avec un environnement vidé, réduit à
+  une courte liste (`PATH`, répertoires temporaires, dossier personnel,
+  locale, variables système Windows). Les secrets de l'hôte, dont les clés
+  d'API des fournisseurs, ne sont jamais hérités.
 - `permissions` : chaque valeur doit être connue ; les doublons sont éliminés.
 
 ### Permissions
@@ -249,8 +254,8 @@ cargo run -p genea-cli -- ext call \
   --entrypoint target/debug/genea-extension-lifespan
 ```
 
-`--entrypoint` est nécessaire ici parce que le manifeste déclare un nom de
-commande simple et que le binaire compilé n'est pas dans `PATH`. Sans
+`--entrypoint` est nécessaire ici parce que le binaire compilé n'est pas dans
+le répertoire du manifeste, seul endroit où le point d'entrée est cherché. Sans
 `--approve`, la commande refuse de démarrer l'extension. Sans `--person`,
 `--input '<json>'` transmet un objet JSON arbitraire.
 
