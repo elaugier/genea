@@ -116,7 +116,7 @@ ouvre directement l’interface web complète pour les sessions dans le navigate
 
 ### Développement depuis les sources
 
-Prérequis : Rust 1.88 ou plus récent et un compilateur C pour `rusqlite`
+Prérequis : Rust 1.89 ou plus récent et un compilateur C pour `rusqlite`
 (`bundled`). Le reste ne demande ni GPU, ni service externe, ni modèle.
 
 ```powershell
@@ -479,8 +479,9 @@ fournisseur de stockage. Les tests d'intégration utilisent la vraie base SQLite
 et le vrai magasin de médias, sans mock réseau.
 
 La CI GitHub Actions (`.github/workflows/ci.yml`) exécute `fmt`, `clippy` avec
-`-D warnings` et tous les tests sur Linux et Windows, avec Rust 1.96 et
-`Cargo.lock` verrouillé.
+`-D warnings` et tous les tests sur Linux, Windows et macOS avec Rust 1.96.
+Elle vérifie aussi la compilation avec Rust 1.89 sous Linux. Les deux tâches
+utilisent le `Cargo.lock` versionné.
 
 ## Docker
 

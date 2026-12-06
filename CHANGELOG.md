@@ -51,7 +51,7 @@ versions sémantiques une fois publié.
 - Export GEDCOM : citations de relation écrites sur la famille qui porte la relation (ou signalées), index pour un export linéaire.
 - IA : résultats d'outils raccourcis pour tenir dans la fenêtre de contexte, reprise bornée sur 429/502/503/504 et connexion refusée, statut de toutes les propositions actualisé dans l'historique, résultat d'outil réduit à `summary` et `data`.
 - TUI/CLI : décompte de lignes fidèle au retour à la ligne par mots, échec d'ouverture du navigateur signalé sous macOS/Linux, test `.env` vérifiant l'absence du secret.
-- CI : actions épinglées par SHA, archive Zig vérifiée par SHA-256, tâche MSRV 1.88 et tests macOS.
+- CI : actions épinglées par SHA, archive Zig vérifiée par SHA-256, vérification de la version minimale de Rust (1.89) et tests macOS.
 
 ### Modifié
 
