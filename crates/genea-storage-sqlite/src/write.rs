@@ -661,13 +661,34 @@ fn delete_entity(
     kind: &'static str,
     expected_revision: u32,
 ) -> Result<()> {
+    // Physical deletion is a purge of the trash: a live row is never deleted,
+    // whatever the caller. This is a storage guarantee, not a convention of
+    // the application service.
     let changed = transaction
         .execute(
-            &format!("DELETE FROM {table} WHERE id = ?1 AND revision = ?2"),
+            &format!(
+                "DELETE FROM {table}
+                 WHERE id = ?1 AND revision = ?2 AND archived_at IS NOT NULL"
+            ),
             params![id, expected_revision],
         )
         .map_err(db_error)?;
     if changed == 0 {
+        let live_at_revision: bool = transaction
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {table}
+                                   WHERE id = ?1 AND revision = ?2 AND archived_at IS NULL)"
+                ),
+                params![id, expected_revision],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if live_at_revision {
+            return Err(StorageError::Conflict(format!(
+                "{kind} {id} must be archived before it can be purged"
+            )));
+        }
         return stale_or_missing(transaction, table, id, kind);
     }
     Ok(())

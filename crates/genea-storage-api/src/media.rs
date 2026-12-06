@@ -28,6 +28,10 @@ pub trait MediaStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Vec<u8>>;
     async fn delete(&self, key: &str) -> Result<bool>;
     async fn exists(&self, key: &str) -> Result<bool>;
+    /// Every key currently held by the store. Without enumeration, bytes
+    /// that no record references could never be found, backed up or
+    /// collected.
+    async fn list_keys(&self) -> Result<Vec<String>>;
     async fn health_check(&self) -> Result<()>;
 }
 

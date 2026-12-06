@@ -571,10 +571,25 @@ impl Tui {
                 Err(error) => return Err(error.user_message()),
             }
         }
-        match self.application.find_person_by_name(query).await {
-            Ok(Some(person)) => Ok(person),
-            Ok(None) => Err(format!("Aucune personne ne correspond à « {query} ».")),
-            Err(error) => Err(error.user_message()),
+        // Same rule as the CLI: a name designating several people is an
+        // error listing the candidates, never an arbitrary first match.
+        let mut people = self
+            .application
+            .search_people(query, 20)
+            .await
+            .map_err(|error| error.user_message())?
+            .items;
+        match people.len() {
+            0 => Err(format!("Aucune personne ne correspond à « {query} ».")),
+            1 => Ok(people.remove(0)),
+            _ => Err(format!(
+                "« {query} » est ambigu : {}. Précisez avec l'identifiant.",
+                people
+                    .iter()
+                    .map(|person| format!("{} [{}]", person.display_name(), person.id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
         }
     }
 
@@ -896,22 +911,18 @@ impl Tui {
             self.push_error("Usage : /source <titre> [type]");
             return;
         }
-        let (title, kind) = if args.len() >= 2 {
-            (&args[0], Some(args[1].as_str()))
-        } else {
-            (&args[0], None)
+        // The last word is the type only when it names a known one; otherwise
+        // every word belongs to the title (`/source Acte de naissance`).
+        let known_kind = args
+            .last()
+            .filter(|_| args.len() >= 2)
+            .and_then(|value| SourceKind::parse_user(value).ok())
+            .filter(|kind| !matches!(kind, SourceKind::Other(_)));
+        let (title, kind) = match known_kind {
+            Some(kind) => (args[..args.len() - 1].join(" "), kind),
+            None => (args.join(" "), SourceKind::Document),
         };
-        let kind = match kind {
-            Some(value) => match SourceKind::parse_user(value) {
-                Ok(kind) => kind,
-                Err(error) => {
-                    self.push_error(error.user_message());
-                    return;
-                }
-            },
-            None => SourceKind::Document,
-        };
-        let command = NewSource::new(kind, title.clone());
+        let command = NewSource::new(kind, title);
         match self
             .application
             .create_source(command, &Actor::user())
@@ -1190,11 +1201,12 @@ impl Tui {
     }
 }
 
-/// Estimates how many terminal rows the wrapped paragraph occupies.
+/// Counts the terminal rows the wrapped paragraph occupies.
 ///
-/// `Paragraph::line_count` is unstable in Ratatui 0.29, so the TUI uses a
-/// conservative character-width estimate to keep auto-scrolling at the end of
-/// the buffer. Word wrapping can only need more rows, never fewer.
+/// The paragraph wraps on words (`Wrap { trim: false }`), which needs more
+/// rows than dividing the text width by the terminal width: a word that does
+/// not fit is moved whole to the next row. Counting rows the same way keeps
+/// the end of a long message reachable by scrolling.
 fn wrapped_line_count(lines: &[Line<'static>], width: u16) -> u16 {
     if width == 0 {
         return 0;
@@ -1202,15 +1214,51 @@ fn wrapped_line_count(lines: &[Line<'static>], width: u16) -> u16 {
     let width = usize::from(width);
     let mut total = 0usize;
     for line in lines {
-        let line_width = line.width();
-        let rows = if line_width == 0 {
-            1
-        } else {
-            line_width.div_ceil(width)
-        };
-        total = total.saturating_add(rows);
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        total = total.saturating_add(wrapped_rows(&text, width));
     }
     u16::try_from(total).unwrap_or(u16::MAX)
+}
+
+/// Rows used by one logical line under greedy word wrapping.
+fn wrapped_rows(text: &str, width: usize) -> usize {
+    let mut rows = 1;
+    let mut column = 0;
+    let mut rest = text;
+    while !rest.is_empty() {
+        // One token: a run of whitespace or a run of non-whitespace.
+        let whitespace = rest.starts_with(char::is_whitespace);
+        let end = rest
+            .find(|ch: char| ch.is_whitespace() != whitespace)
+            .unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(end);
+        rest = tail;
+        let mut length = Line::from(token).width();
+        if column + length <= width {
+            column += length;
+            continue;
+        }
+        if whitespace {
+            // Trailing whitespace that overflows starts the next row.
+            rows += 1;
+            column = 0;
+            continue;
+        }
+        if column > 0 {
+            rows += 1;
+        }
+        // A word longer than a row is broken across as many rows as needed.
+        while length > width {
+            rows += 1;
+            length -= width;
+        }
+        column = length;
+    }
+    rows
 }
 
 fn people_lines(people: &[PersonSummary]) -> Vec<Line<'static>> {
@@ -1417,7 +1465,7 @@ fn proposal_lines(proposals: &[ProposalView]) -> Vec<Line<'static>> {
             "  id : {} · acteur : {} · type : {}",
             view.proposal.id,
             view.proposal.actor,
-            view.mutation.kind_code()
+            view.kind_code()
         )));
         if !view.proposal.rationale.is_empty() {
             lines.push(Line::from(format!("  {}", view.proposal.rationale)));
@@ -1587,11 +1635,16 @@ fn relationship_command(
         "parent" | "parent_child" | "filiation" => (
             RelationshipKind::ParentChild {
                 kind: match detail.unwrap_or("biologique").to_lowercase().as_str() {
+                    "biologique" | "biological" => ParentChildKind::Biological,
                     "adoptive" | "adoptif" => ParentChildKind::Adoptive,
                     "step" | "belle" => ParentChildKind::Step,
                     "tuteur" | "guardian" => ParentChildKind::Guardian,
                     "inconnu" | "unknown" => ParentChildKind::Unknown,
-                    _ => ParentChildKind::Biological,
+                    other => {
+                        return Err(format!(
+                            "Nature inconnue « {other} » : biologique, adoptive, step, tuteur ou inconnu."
+                        ));
+                    }
                 },
             },
             RelationshipRole::Parent,
@@ -1602,9 +1655,14 @@ fn relationship_command(
                 kind: match detail.unwrap_or("mariage").to_lowercase().as_str() {
                     "civil" | "civil_union" => SpousalKind::CivilUnion,
                     "partenariat" | "partnership" => SpousalKind::Partnership,
+                    "mariage" | "marriage" => SpousalKind::Marriage,
                     "libre" | "informal" => SpousalKind::Informal,
                     "inconnu" | "unknown" => SpousalKind::Unknown,
-                    _ => SpousalKind::Marriage,
+                    other => {
+                        return Err(format!(
+                            "Nature inconnue « {other} » : mariage, civil, partenariat, libre ou inconnu."
+                        ));
+                    }
                 },
             },
             RelationshipRole::Spouse,
@@ -1615,9 +1673,14 @@ fn relationship_command(
                 kind: match detail.unwrap_or("germains").to_lowercase().as_str() {
                     "demi" | "half" => SiblingKind::Half,
                     "adoptive" => SiblingKind::Adoptive,
+                    "germains" | "full" => SiblingKind::Full,
                     "step" | "belle" => SiblingKind::Step,
                     "inconnu" | "unknown" => SiblingKind::Unknown,
-                    _ => SiblingKind::Full,
+                    other => {
+                        return Err(format!(
+                            "Nature inconnue « {other} » : germains, demi, adoptive, step ou inconnu."
+                        ));
+                    }
                 },
             },
             RelationshipRole::Sibling,
@@ -1739,5 +1802,30 @@ mod tests {
             PersonId::new("p2").expect("id"),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_misspelt_nature_is_an_error_not_a_default() {
+        let command = |detail| {
+            relationship_command(
+                "parent",
+                detail,
+                PersonId::new("p1").expect("id"),
+                PersonId::new("p2").expect("id"),
+            )
+        };
+        assert!(command(Some("adoptiff")).is_err());
+        assert!(command(Some("adoptif")).is_ok());
+        assert!(command(None).is_ok());
+    }
+
+    #[test]
+    fn word_wrapping_needs_more_rows_than_dividing_the_width() {
+        // 3 words of 6 columns in a 10-column terminal: one word per row,
+        // where the naive estimate (20 columns / 10) says 2.
+        assert_eq!(wrapped_rows("aaaaaa bbbbbb cccccc", 10), 3);
+        assert_eq!(wrapped_rows("", 10), 1);
+        assert_eq!(wrapped_rows("court", 10), 1);
+        assert_eq!(wrapped_rows(&"x".repeat(25), 10), 3);
     }
 }

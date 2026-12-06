@@ -364,6 +364,13 @@ impl Relationship {
         for participant in &self.participants {
             *roles.entry(participant.role.clone()).or_insert(0_u32) += 1;
         }
+        // The typed kinds join exactly two people: every consumer (tree,
+        // exports) takes "the other participant" for granted.
+        if !matches!(self.kind, RelationshipKind::Other { .. }) && self.participants.len() != 2 {
+            return Err(DomainError::validation(
+                "this kind of relationship joins exactly two people",
+            ));
+        }
         match &self.kind {
             RelationshipKind::ParentChild { .. } => {
                 if roles.get(&RelationshipRole::Parent) != Some(&1)
@@ -537,5 +544,44 @@ mod tests {
             now(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_person_cannot_be_their_own_parent_and_extra_participants_are_refused() {
+        let own_parent = Relationship::new(
+            RelationshipId::new("r1").expect("id"),
+            RelationshipKind::ParentChild {
+                kind: ParentChildKind::Biological,
+            },
+            vec![
+                RelationshipParticipant::new(id("p1"), RelationshipRole::Parent),
+                RelationshipParticipant::new(id("p1"), RelationshipRole::Child),
+            ],
+            None,
+            None,
+            None,
+            now(),
+        );
+        assert!(own_parent.is_err());
+
+        let crowded = Relationship::new(
+            RelationshipId::new("r2").expect("id"),
+            RelationshipKind::Spousal {
+                kind: SpousalKind::Marriage,
+            },
+            vec![
+                RelationshipParticipant::new(id("p1"), RelationshipRole::Spouse),
+                RelationshipParticipant::new(id("p2"), RelationshipRole::Spouse),
+                RelationshipParticipant::new(
+                    id("p3"),
+                    RelationshipRole::Other("témoin".to_owned()),
+                ),
+            ],
+            None,
+            None,
+            None,
+            now(),
+        );
+        assert!(crowded.is_err());
     }
 }

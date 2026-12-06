@@ -102,6 +102,13 @@ pub fn prepare(text: &str) -> AppResult<PreparedJsonImport> {
         .saturating_add(file.sources.len())
         .saturating_add(file.assertions.len())
         .saturating_add(file.media.len());
+    if total == 0 {
+        // Usually a renamed or misspelt collection key: importing nothing must
+        // not look like a success.
+        return Err(ApplicationError::InvalidInput(
+            "le fichier ne contient aucune entité à importer".to_owned(),
+        ));
+    }
     if total > MAX_JSON_ENTITIES {
         return Err(ApplicationError::InvalidInput(format!(
             "l'import contient {total} entités, au-delà de la limite de {MAX_JSON_ENTITIES}"

@@ -124,9 +124,9 @@ enum RawLine {
     Continuation(String),
 }
 
-fn parse_raw_lines(text: &str) -> (Vec<RawLine>, Vec<String>) {
+fn parse_raw_lines(text: &str) -> (Vec<RawLine>, Warnings) {
     let mut lines = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings = Warnings::default();
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim_end_matches('\r');
         if line.trim().is_empty() {
@@ -295,9 +295,25 @@ fn pointer(value: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn push_warning(warnings: &mut Vec<String>, warning: String) {
-    if warnings.len() < MAX_WARNINGS {
-        warnings.push(warning);
+/// Warnings kept for display (bounded) plus the real number raised.
+#[derive(Debug, Default)]
+struct Warnings {
+    kept: Vec<String>,
+    total: usize,
+}
+
+impl Warnings {
+    fn merge(&mut self, other: Self) {
+        self.total += other.total;
+        let room = MAX_WARNINGS.saturating_sub(self.kept.len());
+        self.kept.extend(other.kept.into_iter().take(room));
+    }
+}
+
+fn push_warning(warnings: &mut Warnings, warning: String) {
+    warnings.total += 1;
+    if warnings.kept.len() < MAX_WARNINGS {
+        warnings.kept.push(warning);
     }
 }
 
@@ -416,9 +432,11 @@ fn parse_calendar(tokens: &[String]) -> Option<CalendarDate> {
             }
         } else if (1..=31).contains(&number) && day.is_none() {
             day = Some(number as u8);
-        } else if year.is_none() {
+        } else if year.is_none() && number >= 100 {
             year = Some(number);
         } else {
+            // Includes two-digit years (`12 JAN 99`): ambiguous, so the date
+            // is reported as unrecognised instead of becoming the year 99.
             return None;
         }
     }
@@ -437,7 +455,9 @@ struct Context<'a> {
     relationships: Vec<Relationship>,
     sources: Vec<Source>,
     assertions: Vec<Assertion>,
-    warnings: Vec<String>,
+    warnings: Warnings,
+    /// Person identifiers already extracted, for O(1) pointer resolution.
+    person_ids: HashSet<PersonId>,
     /// (parent, child, kind code) already emitted, to avoid duplicates when
     /// several `FAM` records describe the same links.
     seen_relationships: HashSet<(String, String, String)>,
@@ -481,8 +501,16 @@ impl Context<'_> {
         Some(raw)
     }
 
-    fn place_of(&self, node: usize) -> Option<Place> {
-        first_child_value(self.nodes, node, "PLAC").and_then(|value| Place::new(value).ok())
+    fn place_of(&mut self, node: usize) -> Option<Place> {
+        let value = first_child_value(self.nodes, node, "PLAC")?;
+        match Place::new(value) {
+            Ok(place) => Some(place),
+            Err(error) => {
+                let tag = self.nodes[node].tag.clone();
+                self.warn(format!("lieu ignoré ({tag}) : {error}"));
+                None
+            }
+        }
     }
 
     fn description_of(&self, node: usize) -> Option<String> {
@@ -727,6 +755,20 @@ fn extract_person(ctx: &mut Context<'_>, node: usize) {
     for source_xref in ctx.source_xrefs_of(node) {
         ctx.citation(subject.clone(), &source_xref);
     }
+    // The links themselves come from the FAM records; a pointer to a family
+    // that does not exist would otherwise vanish without a trace.
+    for tag in ["FAMC", "FAMS"] {
+        for value in child_values(ctx.nodes, node, tag) {
+            if let Some(family) = pointer(&value)
+                && !ctx.by_xref.contains_key(&family)
+            {
+                ctx.warn(format!(
+                    "{tag} @{family}@ introuvable (individu @{xref}@) : lien familial ignoré"
+                ));
+            }
+        }
+    }
+    ctx.person_ids.insert(person.id.clone());
     ctx.people.push(person);
 
     // Subordinate events.
@@ -812,10 +854,7 @@ fn extract_source(ctx: &mut Context<'_>, node: usize) {
 
 fn resolve_person(ctx: &Context<'_>, xref: &str) -> Option<PersonId> {
     let id = Context::person_id(xref);
-    ctx.people
-        .iter()
-        .any(|person| person.id == id)
-        .then_some(id)
+    ctx.person_ids.contains(&id).then_some(id)
 }
 
 fn extract_family(ctx: &mut Context<'_>, node: usize) {
@@ -1013,7 +1052,7 @@ pub fn parse(
             limit: MAX_GEDCOM_LINES,
         });
     }
-    let (raw, mut warnings) = parse_raw_lines(text);
+    let (raw, warnings) = parse_raw_lines(text);
     if raw.len() > MAX_GEDCOM_NODES {
         return Err(GedcomError::TooLarge {
             what: "nombre de lignes structurées",
@@ -1028,9 +1067,31 @@ pub fn parse(
     }
 
     let mut by_xref: HashMap<String, usize> = HashMap::new();
+    // Level-0 records whose xref is empty or already taken: extracting them
+    // would create two entities with the same identifier and fail the whole
+    // import in storage.
+    let mut rejected: HashSet<usize> = HashSet::new();
+    let mut xref_warnings = Warnings::default();
     for (index, node) in nodes.iter().enumerate() {
         if let Some(xref) = &node.xref {
-            by_xref.entry(xref.clone()).or_insert(index);
+            if xref.trim().is_empty() {
+                rejected.insert(index);
+                push_warning(
+                    &mut xref_warnings,
+                    format!("enregistrement {} ignoré : identifiant @@ vide", node.tag),
+                );
+            } else if by_xref.contains_key(xref) {
+                rejected.insert(index);
+                push_warning(
+                    &mut xref_warnings,
+                    format!(
+                        "enregistrement {} @{xref}@ ignoré : identifiant déjà utilisé",
+                        node.tag
+                    ),
+                );
+            } else {
+                by_xref.insert(xref.clone(), index);
+            }
         }
     }
 
@@ -1044,7 +1105,8 @@ pub fn parse(
         relationships: Vec::new(),
         sources: Vec::new(),
         assertions: Vec::new(),
-        warnings: Vec::new(),
+        warnings: Warnings::default(),
+        person_ids: HashSet::new(),
         seen_relationships: HashSet::new(),
         seen_citations: BTreeSet::new(),
         event_counts: HashMap::new(),
@@ -1058,7 +1120,11 @@ pub fn parse(
         "FAM" => 2,
         _ => 3,
     });
+    ctx.warnings.merge(xref_warnings);
     for &root in &ordered {
+        if rejected.contains(&root) {
+            continue;
+        }
         match nodes[root].tag.as_str() {
             "SOUR" => extract_source(&mut ctx, root),
             "INDI" => extract_person(&mut ctx, root),
@@ -1067,7 +1133,15 @@ pub fn parse(
             other => ctx.warn(format!("enregistrement « {other} » ignoré")),
         }
     }
-    ctx.warnings.append(&mut warnings);
+    ctx.warnings.merge(warnings);
+    let total_warnings = ctx.warnings.total;
+    let mut kept_warnings = ctx.warnings.kept;
+    if total_warnings > kept_warnings.len() {
+        kept_warnings.push(format!(
+            "… et {} autres avertissements non affichés",
+            total_warnings - kept_warnings.len()
+        ));
+    }
 
     let stats = GedcomStats {
         people: ctx.people.len(),
@@ -1075,7 +1149,7 @@ pub fn parse(
         relationships: ctx.relationships.len(),
         sources: ctx.sources.len(),
         assertions: ctx.assertions.len(),
-        warnings: ctx.warnings.len(),
+        warnings: total_warnings,
     };
     Ok(ParsedGedcom {
         people: ctx.people,
@@ -1084,7 +1158,7 @@ pub fn parse(
         sources: ctx.sources,
         assertions: ctx.assertions,
         stats,
-        warnings: ctx.warnings,
+        warnings: kept_warnings,
     })
 }
 
@@ -1385,6 +1459,50 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("ligne 2") && warning.contains("niveau absent"))
+        );
+    }
+
+    #[test]
+    fn duplicate_and_empty_xrefs_are_warnings_not_duplicate_entities() {
+        let text = "0 @I1@ INDI\n1 NAME A /B/\n0 @I1@ INDI\n1 NAME Doublon /B/\n0 @@ INDI\n1 NAME Vide /B/\n";
+        let parsed = parse(text, now(), "x").expect("parse");
+        assert_eq!(parsed.people.len(), 1);
+        assert_eq!(parsed.people[0].display_name(), "A B");
+        assert_eq!(parsed.stats.warnings, 2, "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn the_warning_total_is_reported_beyond_the_retained_list() {
+        let mut text = String::from("0 @I1@ INDI\n1 NAME A /B/\n");
+        for _ in 0..(MAX_WARNINGS + 25) {
+            text.push_str("??? invalide\n");
+        }
+        let parsed = parse(&text, now(), "x").expect("parse");
+        assert_eq!(parsed.stats.warnings, MAX_WARNINGS + 25);
+        assert_eq!(parsed.warnings.len(), MAX_WARNINGS + 1);
+        assert!(
+            parsed
+                .warnings
+                .last()
+                .expect("summary")
+                .contains("25 autres")
+        );
+    }
+
+    #[test]
+    fn losses_that_used_to_be_silent_are_reported() {
+        let long_place = "x".repeat(600);
+        let text = format!(
+            "0 @I1@ INDI\n1 NAME A /B/\n1 FAMC @F9@\n1 BIRT\n2 DATE 12 JAN 99\n2 PLAC {long_place}\n"
+        );
+        let parsed = parse(&text, now(), "x").expect("parse");
+        let all = parsed.warnings.join("\n");
+        assert!(all.contains("FAMC @F9@ introuvable"), "{all}");
+        assert!(all.contains("lieu ignoré"), "{all}");
+        assert!(all.contains("date GEDCOM non reconnue"), "{all}");
+        assert!(
+            parsed.events[0].date.is_none(),
+            "a two-digit year is not the year 99"
         );
     }
 }

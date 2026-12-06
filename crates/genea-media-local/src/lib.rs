@@ -62,7 +62,14 @@ impl LocalMediaStore {
 #[async_trait]
 impl MediaStore for LocalMediaStore {
     async fn put(&self, media: PutMedia) -> Result<StoredObject> {
-        if media.mime_type.trim().is_empty() || !media.mime_type.contains('/') {
+        // Same rule as the domain: bytes are not written for a type the
+        // media record would then refuse.
+        let mime = media.mime_type.as_str();
+        if mime.is_empty()
+            || mime.len() > 255
+            || !mime.contains('/')
+            || mime.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
             return Err(StorageError::invalid("invalid media MIME type"));
         }
         let hash = hex::encode(Sha256::digest(&media.bytes));
@@ -92,7 +99,16 @@ impl MediaStore for LocalMediaStore {
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let temporary = self.root.join("tmp").join(temp_name);
-        if let Err(error) = tokio::fs::write(&temporary, &media.bytes).await {
+        // Flush the bytes to disk before the rename makes them visible: a
+        // later `put` of the same content trusts an existing object blindly.
+        let written = async {
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::File::create(&temporary).await?;
+            file.write_all(&media.bytes).await?;
+            file.sync_all().await
+        }
+        .await;
+        if let Err(error) = written {
             let _ = tokio::fs::remove_file(&temporary).await;
             return Err(StorageError::Io(error));
         }
@@ -141,6 +157,31 @@ impl MediaStore for LocalMediaStore {
     async fn exists(&self, key: &str) -> Result<bool> {
         let path = self.object_path(key)?;
         path.try_exists().map_err(StorageError::Io)
+    }
+
+    async fn list_keys(&self) -> Result<Vec<String>> {
+        let mut keys = Vec::new();
+        let mut prefixes = tokio::fs::read_dir(&self.root).await?;
+        while let Some(prefix) = prefixes.next_entry().await? {
+            let Some(prefix_name) = prefix.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if prefix_name.len() != 2 || !prefix.file_type().await?.is_dir() {
+                continue;
+            }
+            let mut objects = tokio::fs::read_dir(prefix.path()).await?;
+            while let Some(object) = objects.next_entry().await? {
+                if let Some(name) = object.file_name().to_str() {
+                    let key = format!("{prefix_name}/{name}");
+                    // Only well-formed object keys: stray files are not ours.
+                    if self.object_path(&key).is_ok() {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        keys.sort();
+        Ok(keys)
     }
 
     async fn health_check(&self) -> Result<()> {

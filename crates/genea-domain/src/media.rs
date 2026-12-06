@@ -182,6 +182,17 @@ impl Media {
                 "media storage key must not contain control characters",
             ));
         }
+        // An opaque store key, never a path that could leave the store.
+        if storage_key.contains('\\')
+            || storage_key.starts_with('/')
+            || storage_key
+                .split('/')
+                .any(|segment| segment == ".." || segment == ".")
+        {
+            return Err(DomainError::validation(
+                "media storage key must not be a relative or absolute path escape",
+            ));
+        }
         let hash = self.content_hash.trim();
         if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(DomainError::validation(

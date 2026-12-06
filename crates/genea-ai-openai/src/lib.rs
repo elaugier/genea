@@ -23,7 +23,7 @@ use genea_ai_api::{
 use reqwest::Url;
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAiConfig {
     /// Base URL ending at the API root, e.g. `http://127.0.0.1:8080/v1`.
     pub base_url: String,
@@ -41,6 +41,23 @@ pub struct OpenAiConfig {
     /// Server-sent events streaming. Disable for endpoints that reject the
     /// `stream` parameter.
     pub streaming: bool,
+}
+
+/// Masks a secret in `Debug` output while still showing whether it is set.
+fn masked(secret: Option<&String>) -> &'static str {
+    if secret.is_some() { "<set>" } else { "<unset>" }
+}
+
+impl std::fmt::Debug for OpenAiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &masked(self.api_key.as_ref()))
+            .field("allow_remote_data", &self.allow_remote_data)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for OpenAiConfig {
@@ -62,7 +79,6 @@ impl Default for OpenAiConfig {
     }
 }
 
-#[derive(Debug)]
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
     endpoint: String,
@@ -70,6 +86,18 @@ pub struct OpenAiCompatibleProvider {
     capabilities: ModelCapabilities,
     temperature: Option<f32>,
     vision: bool,
+    /// Total budget of a non-streamed request.
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for OpenAiCompatibleProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCompatibleProvider")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &masked(self.api_key.as_ref()))
+            .field("capabilities", &self.capabilities)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAiCompatibleProvider {
@@ -79,6 +107,12 @@ impl OpenAiCompatibleProvider {
         if url.scheme() != "http" && url.scheme() != "https" {
             return Err(AiError::InvalidRequest(
                 "AI base URL must use http:// or https://".to_owned(),
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            // They would be echoed in every error message naming the endpoint.
+            return Err(AiError::InvalidRequest(
+                "AI base URL must not embed credentials; use ai.api_key_env".to_owned(),
             ));
         }
         let host = url
@@ -92,8 +126,12 @@ impl OpenAiCompatibleProvider {
             )));
         }
         let endpoint = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
+        let timeout = Duration::from_secs(config.timeout_secs.max(1));
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs.max(1)))
+            // A stream may legitimately last longer than any total budget:
+            // bound the connection and each period of silence instead.
+            .connect_timeout(timeout)
+            .read_timeout(timeout)
             // The loopback / `allow_remote_data` decision is made on the
             // configured URL only: following a redirect would send the
             // conversation (and the API key) to a host that was never checked.
@@ -117,7 +155,52 @@ impl OpenAiCompatibleProvider {
             },
             temperature: config.temperature,
             vision: config.vision,
+            timeout,
         })
+    }
+
+    /// Sends a request, retrying a bounded number of times when the server is
+    /// starting or saturated (connection refused, 429, 502, 503, 504). The
+    /// user message is already stored at this point: failing on the first
+    /// hiccup would make the user send it twice.
+    async fn send_with_retry(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> AiResult<reqwest::Response> {
+        const MAX_RETRIES: u32 = 2;
+        const MAX_DELAY: Duration = Duration::from_secs(10);
+        let mut attempt = 0;
+        loop {
+            let retryable = attempt < MAX_RETRIES;
+            let Some(request) = builder.try_clone().filter(|_| retryable) else {
+                return builder
+                    .send()
+                    .await
+                    .map_err(|error| self.unreachable(&error));
+            };
+            let mut delay = Duration::from_millis(500 * 2_u64.pow(attempt));
+            match request.send().await {
+                Ok(response) if matches!(response.status().as_u16(), 429 | 502 | 503 | 504) => {
+                    if let Some(seconds) = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                    {
+                        delay = Duration::from_secs(seconds);
+                    }
+                }
+                Ok(response) => return Ok(response),
+                Err(error) if error.is_connect() => {}
+                Err(error) => return Err(self.unreachable(&error)),
+            }
+            tokio::time::sleep(delay.min(MAX_DELAY)).await;
+            attempt += 1;
+        }
+    }
+
+    fn unreachable(&self, error: &reqwest::Error) -> AiError {
+        AiError::Transport(format!("could not reach {}: {error}", self.endpoint))
     }
 
     fn build_body(&self, request: &GenerateRequest) -> AiResult<Value> {
@@ -221,7 +304,7 @@ impl OpenAiCompatibleProvider {
             .to_owned();
         let mut tool_calls = Vec::new();
         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-            for (index, call) in calls.iter().enumerate() {
+            for call in calls {
                 let function = call.get("function").ok_or_else(|| {
                     AiError::Provider("tool call has no function object".to_owned())
                 })?;
@@ -229,24 +312,24 @@ impl OpenAiCompatibleProvider {
                     .get("name")
                     .and_then(Value::as_str)
                     .ok_or_else(|| AiError::Provider("tool call has no name".to_owned()))?;
-                let raw_arguments = function
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}");
-                let arguments = if raw_arguments.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(raw_arguments).map_err(|error| {
+                // Most servers send the arguments as a JSON string; some send
+                // the object itself.
+                let arguments = match function.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(Value::String(raw)) if raw.trim().is_empty() => json!({}),
+                    Some(Value::String(raw)) => serde_json::from_str(raw).map_err(|error| {
                         AiError::Provider(format!(
                             "tool call {name} returned invalid JSON arguments: {error}"
                         ))
-                    })?
+                    })?,
+                    Some(object) => object.clone(),
                 };
                 tool_calls.push(ToolCall {
                     id: call
                         .get("id")
                         .and_then(Value::as_str)
-                        .map_or_else(|| format!("call-{index}"), ToOwned::to_owned),
+                        .filter(|id| !id.is_empty())
+                        .map_or_else(fallback_call_id, ToOwned::to_owned),
                     name: name.to_owned(),
                     arguments,
                 });
@@ -345,6 +428,23 @@ fn parse_finish_reason(reason: &str) -> FinishReason {
     }
 }
 
+/// Upper bounds protecting the process from a runaway or faulty server.
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Identifier for a tool call the server left unnamed. It must be unique
+/// across turns, because the whole history is sent back with these ids.
+fn fallback_call_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "call-{nanos:x}-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 /// Incremental tool call assembled from streamed `delta.tool_calls` fragments.
 #[derive(Debug, Default)]
 struct PartialToolCall {
@@ -368,6 +468,9 @@ struct SseDecoder {
     finish_reason: Option<FinishReason>,
     usage: Usage,
     completed: bool,
+    /// Bytes accumulated in `content` and tool-call arguments.
+    accumulated: usize,
+    overflowed: bool,
 }
 
 impl SseDecoder {
@@ -377,12 +480,32 @@ impl SseDecoder {
         }
         self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
+        if self.overflowed {
+            self.buffer.clear();
+            return events;
+        }
+        if self.buffer.len() > MAX_SSE_LINE_BYTES && !self.buffer.contains(&b'\n') {
+            self.overflow(&mut events, "a server-sent event line");
+            return events;
+        }
         while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
             let raw: Vec<u8> = self.buffer.drain(..=position).collect();
             let line = String::from_utf8_lossy(&raw);
             self.handle_line(line.trim_end_matches(['\r', '\n']), &mut events);
         }
         events
+    }
+
+    /// Stops accumulating and reports the failure once; the orchestrator
+    /// turns an error before completion into a failed turn.
+    fn overflow(&mut self, events: &mut Vec<StreamEvent>, what: &str) {
+        if !self.overflowed {
+            self.overflowed = true;
+            self.buffer.clear();
+            events.push(StreamEvent::Error {
+                message: format!("model stream aborted: {what} exceeds the size limit"),
+            });
+        }
     }
 
     /// Flushes any pending bytes and emits the terminal `Completed` event.
@@ -420,7 +543,7 @@ impl SseDecoder {
             };
             tool_calls.push(ToolCall {
                 id: if partial.id.is_empty() {
-                    format!("call-{}", tool_calls.len())
+                    fallback_call_id()
                 } else {
                     partial.id
                 },
@@ -491,9 +614,21 @@ impl SseDecoder {
             return;
         };
         if let Some(delta) = choice.get("delta") {
+            if self.overflowed {
+                return;
+            }
+            if self.accumulated > MAX_RESPONSE_BYTES {
+                self.overflow(events, "the response");
+                return;
+            }
             if let Some(text) = delta.get("content").and_then(Value::as_str)
                 && !text.is_empty()
             {
+                self.accumulated += text.len();
+                if self.accumulated > MAX_RESPONSE_BYTES {
+                    self.overflow(events, "the response");
+                    return;
+                }
                 self.content.push_str(text);
                 events.push(StreamEvent::TextDelta {
                     text: text.to_owned(),
@@ -501,16 +636,41 @@ impl SseDecoder {
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
-                    let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty());
+                    let index = match call
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|index| usize::try_from(index).ok())
+                    {
+                        Some(index) => index,
+                        // Servers that omit `index`: a fragment carrying a new
+                        // id opens a new call, anything else continues the
+                        // latest one.
+                        None => match self.tool_calls.iter().next_back() {
+                            Some((last, partial)) if id.is_none_or(|id| id == partial.id) => *last,
+                            Some((last, _)) => last + 1,
+                            None => 0,
+                        },
+                    };
                     let partial = self.tool_calls.entry(index).or_default();
-                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                    // `id` and `name` are sent whole; servers that repeat them
+                    // on every fragment must not have them concatenated.
+                    if let Some(id) = id
+                        && partial.id.is_empty()
+                    {
                         partial.id.push_str(id);
                     }
                     if let Some(function) = call.get("function") {
-                        if let Some(name) = function.get("name").and_then(Value::as_str) {
+                        if let Some(name) = function.get("name").and_then(Value::as_str)
+                            && partial.name.is_empty()
+                        {
                             partial.name.push_str(name);
                         }
                         if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                            self.accumulated += arguments.len();
                             partial.arguments.push_str(arguments);
                         }
                     }
@@ -555,14 +715,24 @@ impl ModelProvider for OpenAiCompatibleProvider {
 
     async fn generate(&self, request: GenerateRequest) -> AiResult<GenerateResponse> {
         let body = self.build_body(&request)?;
-        let mut builder = self.client.post(&self.endpoint).json(&body);
+        let mut builder = self
+            .client
+            .post(&self.endpoint)
+            .timeout(self.timeout)
+            .json(&body);
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
-        let response = builder.send().await.map_err(|error| {
-            AiError::Transport(format!("could not reach {}: {error}", self.endpoint))
-        })?;
+        let response = self.send_with_retry(builder).await?;
         let status = response.status();
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(AiError::Provider(format!(
+                "model response larger than {MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
         let text = response
             .text()
             .await
@@ -596,9 +766,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
-        let response = builder.send().await.map_err(|error| {
-            AiError::Transport(format!("could not reach {}: {error}", self.endpoint))
-        })?;
+        let response = self.send_with_retry(builder).await?;
         let status = response.status();
         if !status.is_success() {
             let text = response
@@ -653,7 +821,10 @@ impl ModelProvider for OpenAiCompatibleProvider {
             .endpoint
             .strip_suffix("/chat/completions")
             .unwrap_or(&self.endpoint);
-        let mut builder = self.client.get(format!("{base}/models"));
+        let mut builder = self
+            .client
+            .get(format!("{base}/models"))
+            .timeout(self.timeout);
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
@@ -966,5 +1137,147 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, StreamEvent::Completed { .. }))
         );
+    }
+
+    fn completed_calls(events: &[StreamEvent]) -> Vec<ToolCall> {
+        events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Completed { response } => Some(response.message.tool_calls.clone()),
+                _ => None,
+            })
+            .expect("completed event")
+    }
+
+    #[test]
+    fn sse_keeps_calls_apart_when_the_server_omits_index() {
+        let events = decode(&[
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"person.search\",\"arguments\":\"{\\\"query\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"A\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"b\",\"function\":{\"name\":\"person.search\",\"arguments\":\"{\\\"query\\\":\\\"B\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Error { .. })),
+            "{events:?}"
+        );
+        let calls = completed_calls(&events);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].id, "a");
+        assert_eq!(calls[0].arguments, json!({"query": "A"}));
+        assert_eq!(calls[1].id, "b");
+        assert_eq!(calls[1].arguments, json!({"query": "B"}));
+    }
+
+    #[test]
+    fn sse_does_not_concatenate_a_repeated_id_or_name() {
+        let events = decode(&[
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"person.search\",\"arguments\":\"{\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"person.search\",\"arguments\":\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        let calls = completed_calls(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].name, "person.search");
+    }
+
+    #[test]
+    fn an_endless_sse_line_is_reported_instead_of_buffered() {
+        let mut decoder = SseDecoder::default();
+        let chunk = vec![b'x'; MAX_SSE_LINE_BYTES / 2 + 1];
+        let mut events = decoder.push_bytes(&chunk);
+        events.extend(decoder.push_bytes(&chunk));
+        events.extend(decoder.push_bytes(&chunk));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, StreamEvent::Error { .. }))
+                .count(),
+            1
+        );
+        assert!(decoder.buffer.is_empty());
+    }
+
+    #[test]
+    fn object_arguments_and_missing_ids_are_accepted() {
+        let response = json!({
+            "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "person.search", "arguments": {"query": "A"}}},
+                {"function": {"name": "person.search", "arguments": "{\"query\":\"B\"}"}}
+            ]}}]
+        });
+        let parsed = OpenAiCompatibleProvider::parse_response(&response).expect("response");
+        let calls = parsed.message.tool_calls;
+        assert_eq!(calls[0].arguments, json!({"query": "A"}));
+        assert_eq!(calls[1].arguments, json!({"query": "B"}));
+        assert_ne!(calls[0].id, calls[1].id);
+    }
+
+    #[test]
+    fn secrets_stay_out_of_debug_output_and_urls() {
+        let config = OpenAiConfig {
+            api_key: Some("sk-secret-value".to_owned()),
+            ..OpenAiConfig::default()
+        };
+        assert!(!format!("{config:?}").contains("sk-secret-value"));
+        let provider = OpenAiCompatibleProvider::new(config).expect("provider");
+        assert!(!format!("{provider:?}").contains("sk-secret-value"));
+
+        let with_credentials = OpenAiConfig {
+            base_url: "http://user:motdepasse@127.0.0.1:8080/v1".to_owned(),
+            ..OpenAiConfig::default()
+        };
+        assert!(OpenAiCompatibleProvider::new(with_credentials).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_saturated_server_is_retried_before_failing_the_turn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+            let responses = [
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            ];
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buffer = vec![0_u8; 65_536];
+                let mut read = 0;
+                // Read the headers and the JSON body of the request.
+                loop {
+                    let count = socket.read(&mut buffer[read..]).await.expect("read");
+                    read += count;
+                    let text = String::from_utf8_lossy(&buffer[..read]);
+                    if count == 0 || text.trim_end().ends_with('}') {
+                        break;
+                    }
+                }
+                socket.write_all(response.as_bytes()).await.expect("write");
+                socket.shutdown().await.ok();
+            }
+        });
+        let provider = OpenAiCompatibleProvider::new(OpenAiConfig {
+            base_url: format!("http://{address}/v1"),
+            streaming: false,
+            ..OpenAiConfig::default()
+        })
+        .expect("provider");
+        let response = provider
+            .generate(GenerateRequest::new(vec![ChatMessage::user("bonjour")]))
+            .await
+            .expect("the second attempt succeeds");
+        assert_eq!(response.message.content, "ok");
+        server.await.expect("server");
     }
 }

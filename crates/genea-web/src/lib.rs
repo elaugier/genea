@@ -62,6 +62,8 @@ const MAX_MEDIA_BODY_BYTES: usize = 32 * 1024 * 1024;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const WRITE_RATE_LIMIT: u32 = 120;
 const CHAT_RATE_LIMIT: u32 = 12;
+const FILE_RATE_LIMIT: u32 = 20;
+const MEDIA_RATE_LIMIT: u32 = 30;
 
 #[derive(Debug, Error)]
 pub enum WebError {
@@ -658,11 +660,18 @@ async fn chat(
     if request.message.trim().is_empty() {
         return Err(ApiError::bad_request("le message ne doit pas être vide"));
     }
+    // Checked before the stream opens, so an unknown conversation is a 404
+    // and not an `error` event inside a 200 response.
+    if let Some(id) = request.conversation_id.as_deref()
+        && web.application.get_conversation(id).await?.is_none()
+    {
+        return Err(ApiError::not_found("conversation", id));
+    }
 
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<ChatEvent>();
     let message = request.message;
     let conversation_id = request.conversation_id;
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let delta_sender = sender.clone();
         let outcome = orchestrator
             .chat_streaming(conversation_id.as_deref(), &message, &|delta: &str| {
@@ -676,13 +685,36 @@ async fn chat(
         let _ = sender.send(terminal);
     });
 
-    let events = stream::unfold(receiver, |mut receiver| async move {
-        receiver
-            .recv()
-            .await
-            .map(|event| (Ok::<_, Infallible>(event.into_sse()), receiver))
-    });
+    // The turn lives exactly as long as the response: when the client goes
+    // away the stream is dropped, and the guard aborts the model turn instead
+    // of letting it run tool rounds nobody will read.
+    let guard = AbortOnDrop(task.abort_handle());
+    let events = stream::unfold(
+        (receiver, guard, false),
+        |(mut receiver, guard, finished)| async move {
+            if finished {
+                return None;
+            }
+            let event = receiver.recv().await.unwrap_or_else(|| {
+                // The task ended (panic) without a terminal event.
+                ChatEvent::Error("le tour de conversation s'est interrompu".to_owned())
+            });
+            let terminal = !matches!(event, ChatEvent::Delta(_));
+            Some((
+                Ok::<_, Infallible>(event.into_sse()),
+                (receiver, guard, terminal),
+            ))
+        },
+    );
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 // ------------------------------------------------------------------ media
@@ -758,13 +790,12 @@ async fn propose_media(
         }
         file_name = field.file_name().map(str::to_owned);
         mime_type = field.content_type().map(str::to_owned);
-        bytes = Some(
+        bytes = Some(Vec::from(
             field
                 .bytes()
                 .await
-                .map_err(|error| ApiError::bad_request(error.to_string()))?
-                .to_vec(),
-        );
+                .map_err(|error| ApiError::bad_request(error.to_string()))?,
+        ));
         break;
     }
     let file_name = file_name
@@ -801,6 +832,7 @@ async fn propose_media(
             bytes,
         })
         .await?;
+    let staged_key = stored.key.clone();
     let mutation = ProposedMutation::CreateMedia(StagedMedia {
         kind,
         file_name,
@@ -819,7 +851,15 @@ async fn propose_media(
             "Média téléversé depuis l’interface web locale ; validation humaine requise.",
             &Actor::new("web:browser"),
         )
-        .await?;
+        .await;
+    let proposal = match proposal {
+        Ok(proposal) => proposal,
+        Err(error) => {
+            // No proposal owns the bytes just written: do not leave them.
+            web.application.discard_staged_blob(&staged_key).await;
+            return Err(error.into());
+        }
+    };
     let view = web
         .application
         .proposal(&proposal.id)
@@ -853,10 +893,19 @@ async fn write_guard(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(response) = enforce_rate_limit(&web, request.uri().path()).await {
+    // Requests without a valid token have their own bucket: they are still
+    // throttled (token guessing), but cannot exhaust the quota of the
+    // legitimate page.
+    let authorised = token_is_valid(request.headers(), &web);
+    let (key, limit) = if authorised {
+        rate_bucket(request.uri().path())
+    } else {
+        ("unauthorised", WRITE_RATE_LIMIT)
+    };
+    if let Some(response) = enforce_rate_limit(&web, key, limit).await {
         return response;
     }
-    if token_is_valid(request.headers(), &web) {
+    if authorised {
         next.run(request).await
     } else {
         warn!("rejected write request without a valid write token");
@@ -864,12 +913,20 @@ async fn write_guard(
     }
 }
 
-async fn enforce_rate_limit(web: &WebState, path: &str) -> Option<Response> {
-    let (key, limit) = if path == "/api/chat" {
+/// One bucket per family of routes, with a lower quota for the expensive ones.
+fn rate_bucket(path: &str) -> (&'static str, u32) {
+    if path == "/api/chat" {
         ("chat", CHAT_RATE_LIMIT)
+    } else if path.starts_with("/api/files/") {
+        ("files", FILE_RATE_LIMIT)
+    } else if path == "/api/media/propose" {
+        ("media", MEDIA_RATE_LIMIT)
     } else {
         ("writes", WRITE_RATE_LIMIT)
-    };
+    }
+}
+
+async fn enforce_rate_limit(web: &WebState, key: &'static str, limit: u32) -> Option<Response> {
     let now = Instant::now();
     let mut limits = web.rate_limits.lock().await;
     let window = limits.entry(key).or_insert_with(|| RateWindow {

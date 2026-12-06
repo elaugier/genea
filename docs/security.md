@@ -354,7 +354,7 @@ au compte.
   le jeton d'écriture. Le jeton n'est pas un contrôle d'accès.
 - Pas de bac à sable pour les extensions approuvées ; elles sont donc expérimentales, désactivées par défaut et hors du parcours grand public.
 - Pas de signature ni de vérification d'intégrité des manifestes.
-- Pas d’authentification par compte ni de verrouillage de compte. Les écritures web ont une limitation de débit locale en mémoire (120 requêtes/minute, dont 12 tours de chat/minute), suffisante contre les boucles et la force brute simple mais pas contre un processus local déjà autorisé.
+- Pas d’authentification par compte ni de verrouillage de compte. Les écritures web ont une limitation de débit locale en mémoire, par famille de routes (120 propositions/minute, 12 tours de chat, 20 opérations de fichiers, 30 téléversements de médias ; les requêtes sans jeton valide ont leur propre compteur), suffisante contre les boucles et la force brute simple mais pas contre un processus local déjà autorisé.
 - Pas de politique de rétention ou d'effacement automatique des conversations.
   L'onglet Assistant conserve l'historique dans SQLite et permet de reprendre
   une conversation après rechargement ; il n'existe pas encore de purge ou
@@ -365,8 +365,10 @@ au compte.
   exports tiers n'est pas garantie. Les médias GEDCOM (`OBJE`) ne sont pas
   importés. L'interface web permet désormais de téléverser des images/PDF vers
   une zone de stockage intermédiaire, puis de n'enregistrer les métadonnées
-  qu'après acceptation humaine ; les blobs rejetés ne sont pas encore
-  automatiquement nettoyés.
+  qu'après acceptation humaine. Les octets d'une proposition rejetée, en échec
+  ou jamais créée sont supprimés s'ils ne sont référencés par rien d'autre ;
+  `genea media-gc` liste (et, avec `--apply`, supprime) les fichiers que plus
+  aucun média ni aucune proposition ouverte ne référence.
 - Le chat web applique une limite de 12 tours/minute et l'orchestrateur borne
   les appels d'outils à `MAX_TOOL_ROUNDS` ; ces garde-fous ne remplacent pas un
   quota fournisseur ou une authentification.

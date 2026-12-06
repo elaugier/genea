@@ -4,7 +4,6 @@
 //! fresh installation can exercise the TUI, the web views, the tree renderer
 //! and the proposal workflow without importing real personal data.
 
-use chrono::Utc;
 use genea_domain::{
     AssertionStatus, EventId, EventKind, EventParticipant, GenealogicalDate, MediaId, MediaKind,
     MediaTarget, NameKind, ParentChildKind, ParticipantRole, PersonId, PersonName, Place,
@@ -478,7 +477,7 @@ pub async fn seed_demo(application: &Application) -> AppResult<DemoData> {
     let conversation = application
         .start_conversation("Démonstration genea")
         .await?;
-    let now = Utc::now();
+    let now = application.now();
     application
         .append_message(&Message {
             id: format!("{}-demo-system", conversation.id),

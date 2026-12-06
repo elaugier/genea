@@ -18,6 +18,9 @@ pub enum OrchestratorError {
     #[error("le message est vide")]
     EmptyMessage,
 
+    #[error("un tour est déjà en cours dans la conversation {0} ; attendez sa réponse")]
+    ConversationBusy(String),
+
     #[error("erreur de sérialisation : {0}")]
     Serialization(#[from] serde_json::Error),
 }

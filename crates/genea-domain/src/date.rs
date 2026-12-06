@@ -295,12 +295,12 @@ impl GenealogicalDate {
             let (start, end) = split_range(rest).ok_or_else(|| {
                 DomainError::invalid_date("an interval needs two dates, e.g. 'entre 1900 et 1910'")
             })?;
-            let from = parse_calendar_date(start)?;
-            let to = parse_calendar_date(end)?;
+            let from = parse_calendar_date(without_uncertainty(start))?;
+            let to = parse_calendar_date(without_uncertainty(end))?;
             return Self::between(from, to).map(|date| date.with_original(original));
         } else if let Some((start, end)) = split_range(&lowered) {
-            let from = parse_calendar_date(start)?;
-            let to = parse_calendar_date(end)?;
+            let from = parse_calendar_date(without_uncertainty(start))?;
+            let to = parse_calendar_date(without_uncertainty(end))?;
             return Self::between(from, to).map(|date| date.with_original(original));
         } else {
             (DateQualifier::Exact, lowered.as_str())
@@ -325,6 +325,12 @@ impl GenealogicalDate {
             original: Some(original.to_owned()),
         })
     }
+}
+
+/// An interval is already an expression of uncertainty: a `?` on one of its
+/// bounds is accepted and kept only in the original wording.
+fn without_uncertainty(bound: &str) -> &str {
+    bound.trim().trim_end_matches('?').trim()
 }
 
 fn strip_prefix_any<'a>(input: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -357,6 +363,13 @@ fn parse_calendar_date(input: &str) -> Result<CalendarDate, DomainError> {
             .map(|part| part.trim().parse::<i32>())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| DomainError::invalid_date(format!("invalid date '{input}'")))?;
+        // `12/05/90` is ambiguous (1890? 1990?) and must not silently become
+        // the year 90: a slash date needs an unabbreviated year.
+        if parts.last().is_some_and(|year| *year < 100) {
+            return Err(DomainError::invalid_date(format!(
+                "ambiguous year in '{input}': write the full year"
+            )));
+        }
         return match parts.as_slice() {
             [year] => CalendarDate::new(*year, None, None),
             [month, year] => CalendarDate::new(*year, Some(to_month(*month)?), None),
@@ -555,5 +568,15 @@ mod tests {
             serde_json::from_str::<GenealogicalDate>(&json).expect("round trip"),
             date
         );
+    }
+
+    #[test]
+    fn ambiguous_two_digit_years_and_uncertain_intervals() {
+        assert!(GenealogicalDate::parse("12/05/90").is_err());
+        assert!(GenealogicalDate::parse("12/05/1890").is_ok());
+        let date = GenealogicalDate::parse("entre 1900 et 1910?").expect("uncertain interval");
+        assert_eq!(date.qualifier, DateQualifier::Between);
+        assert_eq!(date.to.expect("upper bound").year, 1910);
+        assert_eq!(date.original.as_deref(), Some("entre 1900 et 1910?"));
     }
 }

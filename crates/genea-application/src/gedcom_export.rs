@@ -234,8 +234,12 @@ pub fn export(bundle: &ExportBundle) -> GedcomExport {
         {
             continue;
         }
+        // Reserved like person and source xrefs: an imported person may
+        // already be called `F1`.
+        let xref = allocate_xref(format!("F{}", families.len() + 1), &used);
+        used.insert(xref.clone());
         families.push(Family {
-            xref: format!("F{}", families.len() + 1),
+            xref,
             spouses,
             children: Vec::new(),
         });
@@ -363,6 +367,106 @@ pub fn export(bundle: &ExportBundle) -> GedcomExport {
         }
     }
 
+    let mut written_events: BTreeSet<EventId> = BTreeSet::new();
+
+    // ----- family indexes ---------------------------------------------------------------
+    // Built once, so writing stays linear instead of scanning every family
+    // for every person and every event for every family.
+    let mut families_of_spouse: BTreeMap<PersonId, Vec<usize>> = BTreeMap::new();
+    let mut families_of_child: BTreeMap<PersonId, Vec<usize>> = BTreeMap::new();
+    for (index, family) in families.iter().enumerate() {
+        for spouse in &family.spouses {
+            families_of_spouse
+                .entry(spouse.clone())
+                .or_default()
+                .push(index);
+        }
+        for (child, _) in &family.children {
+            families_of_child
+                .entry(child.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+    // The family formed by exactly these two spouses, if any.
+    let couple_family = |first: &PersonId, second: &PersonId| -> Option<usize> {
+        families_of_spouse
+            .get(first)?
+            .iter()
+            .copied()
+            .find(|&index| families[index].spouses.contains(second))
+    };
+    let mut family_events: BTreeMap<usize, Vec<(&'static str, &Event)>> = BTreeMap::new();
+    for event in &bundle.events {
+        let Placement::Family(tag) = placement(&event.kind) else {
+            continue;
+        };
+        if let [first, second] = event.participants.as_slice()
+            && let Some(index) = couple_family(&first.person_id, &second.person_id)
+        {
+            family_events.entry(index).or_default().push((tag, event));
+        }
+    }
+    // A citation of a relationship is written on the family that actually
+    // carries that relationship: the couple for a union, the family where the
+    // parent is a spouse and the child a child for a filiation.
+    let mut family_citations: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for relationship in &bundle.relationships {
+        let Some(xrefs) = relationship_sources.get(&relationship.id) else {
+            continue;
+        };
+        let with_role = |role: RelationshipRole| {
+            relationship
+                .participants
+                .iter()
+                .filter(move |participant| participant.role == role)
+                .map(|participant| &participant.person_id)
+        };
+        let carrier = match &relationship.kind {
+            RelationshipKind::Spousal { .. } => {
+                let mut spouses = with_role(RelationshipRole::Spouse);
+                match (spouses.next(), spouses.next()) {
+                    (Some(first), Some(second)) => couple_family(first, second),
+                    _ => None,
+                }
+            }
+            RelationshipKind::ParentChild { .. } => {
+                match (
+                    with_role(RelationshipRole::Parent).next(),
+                    with_role(RelationshipRole::Child).next(),
+                ) {
+                    (Some(parent), Some(child)) => families_of_spouse
+                        .get(parent)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .find(|&index| {
+                            families[index]
+                                .children
+                                .iter()
+                                .any(|(candidate, _)| candidate == child)
+                        }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match carrier {
+            Some(index) => {
+                let citations = family_citations.entry(index).or_default();
+                for xref in xrefs {
+                    if !citations.contains(xref) {
+                        citations.push(xref.clone());
+                    }
+                }
+            }
+            None => warnings.push(format!(
+                "citation(s) de la relation {} non exportée(s) : aucune famille GEDCOM ne porte cette relation",
+                relationship.id
+            )),
+        }
+    }
+
     // ----- HEAD ----------------------------------------------------------------------
     lines.push("0 HEAD".to_owned());
     lines.push("1 SOUR genea".to_owned());
@@ -417,17 +521,24 @@ pub fn export(bundle: &ExportBundle) -> GedcomExport {
             match placement(&event.kind) {
                 Placement::Individual(tag) => {
                     write_event_lines(&mut lines, tag, event, &sources);
+                    written_events.insert(event.id.clone());
                 }
                 Placement::Generic(label) => {
                     write_event_lines(&mut lines, "EVEN", event, &sources);
                     lines.push(format!("2 TYPE {}", escape(&label)));
+                    written_events.insert(event.id.clone());
                 }
-                Placement::Family(_) => {
-                    unreachable!("person_events never collects family events")
-                }
+                // Family events are written with their FAM record below.
+                Placement::Family(_) => {}
             }
         }
-        for family in &families {
+        // A family may list the person as spouse, as child, or both; the
+        // index keeps the families in their original order.
+        let mut linked: BTreeSet<usize> = BTreeSet::new();
+        linked.extend(families_of_spouse.get(&person.id).into_iter().flatten());
+        linked.extend(families_of_child.get(&person.id).into_iter().flatten());
+        for index in linked {
+            let family = &families[index];
             if family.spouses.contains(&person.id) {
                 lines.push(format!("1 FAMS @{}@", family.xref));
             }
@@ -438,7 +549,7 @@ pub fn export(bundle: &ExportBundle) -> GedcomExport {
     }
 
     // ----- FAM ----------------------------------------------------------------------------
-    for family in &families {
+    for (index, family) in families.iter().enumerate() {
         lines.push(format!("0 @{}@ FAM", family.xref));
         for (position, spouse) in family.spouses.iter().enumerate() {
             let Some(xref) = person_xref.get(spouse) else {
@@ -460,48 +571,13 @@ pub fn export(bundle: &ExportBundle) -> GedcomExport {
                 }
             }
         }
-        for event in &bundle.events {
-            let Placement::Family(tag) = placement(&event.kind) else {
-                continue;
-            };
-            let matches_family = !event.participants.is_empty()
-                && event
-                    .participants
-                    .iter()
-                    .all(|p| family.spouses.contains(&p.person_id))
-                && event.participants.len() == family.spouses.len();
-            if !matches_family {
-                continue;
-            }
+        for (tag, event) in family_events.get(&index).into_iter().flatten() {
             let sources = event_sources.get(&event.id).cloned().unwrap_or_default();
             write_event_lines(&mut lines, tag, event, &sources);
+            written_events.insert(event.id.clone());
         }
-        for relationship in &bundle.relationships {
-            let Some(xrefs) = relationship_sources.get(&relationship.id) else {
-                continue;
-            };
-            let participants: Vec<PersonId> = relationship
-                .participants
-                .iter()
-                .filter(|p| {
-                    matches!(
-                        p.role,
-                        RelationshipRole::Spouse
-                            | RelationshipRole::Parent
-                            | RelationshipRole::Child
-                    )
-                })
-                .map(|p| p.person_id.clone())
-                .collect();
-            if participants.len() == family.spouses.len()
-                && participants.iter().all(|id| {
-                    family.spouses.contains(id) || family.children.iter().any(|(c, _)| c == id)
-                })
-            {
-                for xref in xrefs {
-                    lines.push(format!("1 SOUR @{xref}@"));
-                }
-            }
+        for xref in family_citations.get(&index).into_iter().flatten() {
+            lines.push(format!("1 SOUR @{xref}@"));
         }
     }
 
@@ -521,6 +597,23 @@ pub fn export(bundle: &ExportBundle) -> GedcomExport {
     }
 
     lines.push("0 TRLR".to_owned());
+
+    // ----- losses -----------------------------------------------------------------
+    for event in &bundle.events {
+        if !written_events.contains(&event.id) {
+            warnings.push(format!(
+                "événement {} ({}) non exporté : aucun individu sujet ni couple GEDCOM ne peut le porter",
+                event.id,
+                event.kind.code()
+            ));
+        }
+    }
+    if !bundle.media.is_empty() {
+        warnings.push(format!(
+            "{} média(s) non exporté(s) : GEDCOM ne transporte pas les fichiers joints",
+            bundle.media.len()
+        ));
+    }
 
     GedcomExport {
         text: lines.join("\n"),
@@ -914,5 +1007,104 @@ mod tests {
     fn a_line_break_in_a_single_line_value_cannot_forge_a_record() {
         assert_eq!(escape("Jean\n0 @I99@ INDI\r\0"), "Jean 0 @@I99@@ INDI  ");
         assert!(PersonName::simple("Jean\n0 @I99@ INDI").is_err());
+    }
+
+    #[test]
+    fn family_xrefs_do_not_collide_with_imported_person_xrefs() {
+        let mut first = Person::new(
+            PersonId::from_trusted("p1"),
+            vec![PersonName::simple("Un Conjoint").expect("name")],
+            None,
+            None,
+            now(),
+        )
+        .expect("person");
+        first
+            .metadata
+            .insert("gedcom.xref".to_owned(), "@F1@".to_owned());
+        let second = Person::new(
+            PersonId::from_trusted("p2"),
+            vec![PersonName::simple("Autre Conjoint").expect("name")],
+            None,
+            None,
+            now(),
+        )
+        .expect("person");
+        let couple = Relationship::new(
+            RelationshipId::from_trusted("r1"),
+            RelationshipKind::Spousal {
+                kind: genea_domain::SpousalKind::Marriage,
+            },
+            vec![
+                genea_domain::RelationshipParticipant::new(
+                    PersonId::from_trusted("p1"),
+                    RelationshipRole::Spouse,
+                ),
+                genea_domain::RelationshipParticipant::new(
+                    PersonId::from_trusted("p2"),
+                    RelationshipRole::Spouse,
+                ),
+            ],
+            None,
+            None,
+            None,
+            now(),
+        )
+        .expect("relationship");
+        let exported = export(&bundle(
+            vec![first, second],
+            Vec::new(),
+            vec![couple],
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(exported.text.contains("0 @F1@ INDI"), "{}", exported.text);
+        assert!(!exported.text.contains("0 @F1@ FAM"), "{}", exported.text);
+        assert_eq!(
+            exported.text.matches(" FAM\n").count(),
+            1,
+            "{}",
+            exported.text
+        );
+    }
+
+    #[test]
+    fn an_event_no_record_can_carry_is_reported() {
+        let person = Person::new(
+            PersonId::from_trusted("p1"),
+            vec![PersonName::simple("Témoin Seul").expect("name")],
+            None,
+            None,
+            now(),
+        )
+        .expect("person");
+        let event = Event::new(
+            EventId::from_trusted("e1"),
+            EventKind::Birth,
+            None,
+            None,
+            vec![genea_domain::EventParticipant::new(
+                PersonId::from_trusted("p1"),
+                ParticipantRole::Witness,
+            )],
+            None,
+            now(),
+        )
+        .expect("event");
+        let exported = export(&bundle(
+            vec![person],
+            vec![event],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        assert!(
+            exported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("e1") && warning.contains("non exporté")),
+            "{:?}",
+            exported.warnings
+        );
     }
 }

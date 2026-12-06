@@ -13,7 +13,7 @@ pub fn now_text() -> String {
 /// Reads a `COUNT(*)` result. rusqlite does not implement `FromSql` for u64.
 pub fn count_row(row: &Row<'_>) -> rusqlite::Result<u64> {
     let value: i64 = row.get(0)?;
-    Ok(u64::try_from(value).unwrap_or(0))
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
 }
 
 pub fn time_text(value: DateTime<Utc>) -> String {
@@ -53,8 +53,13 @@ pub fn normalize(value: &str) -> String {
             'œ' | 'Œ' => vec!['o', 'e'],
             'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => vec!['u'],
             'ý' | 'ÿ' | 'Ý' => vec!['y'],
-            'ß' => vec!['s', 's'],
-            other => vec![other.to_lowercase().next().unwrap_or(other)],
+            'ß' | 'ẞ' => vec!['s', 's'],
+            // Lowercasing may yield several characters (`İ`): keep the base
+            // letters and drop combining marks, as for the accents above.
+            other => other
+                .to_lowercase()
+                .filter(|lowered| !('\u{0300}'..='\u{036f}').contains(lowered))
+                .collect(),
         })
         .collect()
 }

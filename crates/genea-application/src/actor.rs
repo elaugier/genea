@@ -32,6 +32,19 @@ impl Actor {
         Self(format!("user-approved:{proposer}:{proposal_id}"))
     }
 
+    /// Whether this actor may author a proposal: a human (`user`), the local
+    /// web page, a model or an extension. Anything else — in particular an
+    /// approval actor, which would forge a human decision — is refused.
+    #[must_use]
+    pub fn may_propose(&self) -> bool {
+        let name = self.0.as_str();
+        name == "user"
+            || ["web:", "ai:", "extension:"].iter().any(|prefix| {
+                name.strip_prefix(prefix)
+                    .is_some_and(|rest| !rest.is_empty())
+            })
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0

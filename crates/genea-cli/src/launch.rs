@@ -199,12 +199,36 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     let program = "open";
     #[cfg(not(any(windows, target_os = "macos")))]
     let program = "xdg-open";
-    std::process::Command::new(program)
+    let mut child = std::process::Command::new(program)
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()?;
+    // `open` and `xdg-open` exit quickly and report failure through their
+    // status; wait briefly so the caller can show the URL to open by hand.
+    // `explorer.exe` returns a non-zero status even on success, so its status
+    // says nothing and is not consulted.
+    #[cfg(not(windows))]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        loop {
+            match child.try_wait()? {
+                Some(status) if status.success() => return Ok(()),
+                Some(status) => {
+                    return Err(std::io::Error::other(format!(
+                        "{program} a échoué ({status})"
+                    )));
+                }
+                None if std::time::Instant::now() >= deadline => break,
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
+    // Reap the child whenever it ends instead of leaving a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 

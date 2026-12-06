@@ -3,22 +3,41 @@ use serde::{Deserialize, Serialize};
 /// Page request shared by list/search methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageRequest {
-    pub limit: u32,
-    pub offset: u32,
+    limit: u32,
+    offset: u32,
 }
 
 impl PageRequest {
+    /// Largest page a caller may ask for.
+    pub const MAX_LIMIT: u32 = 500;
+
+    /// The limit is always within `1..=MAX_LIMIT`: the fields are private so
+    /// that no literal can bypass the clamp.
     #[must_use]
-    pub fn new(limit: u32, offset: u32) -> Self {
-        Self {
-            limit: limit.clamp(1, 500),
-            offset,
-        }
+    pub const fn new(limit: u32, offset: u32) -> Self {
+        let limit = if limit == 0 {
+            1
+        } else if limit > Self::MAX_LIMIT {
+            Self::MAX_LIMIT
+        } else {
+            limit
+        };
+        Self { limit, offset }
     }
 
     #[must_use]
-    pub fn first(limit: u32) -> Self {
+    pub const fn first(limit: u32) -> Self {
         Self::new(limit, 0)
+    }
+
+    #[must_use]
+    pub const fn limit(self) -> u32 {
+        self.limit
+    }
+
+    #[must_use]
+    pub const fn offset(self) -> u32 {
+        self.offset
     }
 }
 
@@ -65,8 +84,7 @@ impl<T> Page<T> {
 
     #[must_use]
     pub fn has_more(&self) -> bool {
-        u64::from(self.offset) + self.items.len() as u64 > 0
-            && u64::from(self.offset) + (self.items.len() as u64) < self.total
+        u64::from(self.offset) + (self.items.len() as u64) < self.total
     }
 }
 

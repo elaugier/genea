@@ -79,6 +79,7 @@ struct RawManifest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawExtension {
     id: String,
     name: String,
@@ -353,5 +354,22 @@ permissions = ["person:read", "event:read"]
                 .to_string()
                 .contains(&directory.path().display().to_string())
         );
+    }
+
+    #[test]
+    fn rejects_a_misspelt_key_instead_of_loading_without_permissions() {
+        let text = VALID.replace("permissions =", "permission =");
+        assert!(ExtensionManifest::parse(&text, ".").is_err());
+    }
+
+    #[test]
+    fn the_entrypoint_is_never_resolved_through_path() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        // A program that certainly exists on PATH, but not in the manifest
+        // directory: it must not be found.
+        let program = if cfg!(windows) { "cmd" } else { "sh" };
+        let text = VALID.replace("genea-extension-lifespan", program);
+        let manifest = ExtensionManifest::parse(&text, directory.path()).expect("manifest");
+        assert!(manifest.resolve_entrypoint().is_err());
     }
 }

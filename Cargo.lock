@@ -949,12 +949,8 @@ dependencies = [
 name = "genea-extensions"
 version = "0.1.0"
 dependencies = [
- "async-trait",
- "chrono",
- "genea-ai-api",
  "genea-application",
  "genea-domain",
- "genea-orchestrator",
  "serde",
  "serde_json",
  "tempfile",

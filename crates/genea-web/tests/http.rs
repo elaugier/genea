@@ -693,19 +693,10 @@ async fn invalid_form_dates_and_urls_are_rejected_before_any_proposal() {
             }
         }
     });
-    let (status, view) = oneshot_json(&app, post("/api/proposals", Some(&token), &bad_url)).await;
-    assert_eq!(status, StatusCode::CREATED, "{view}");
-    let id = view["proposal"]["id"].as_str().expect("id").to_owned();
-    let (status, body) = oneshot_json(
-        &app,
-        post(
-            &format!("/api/proposals/{id}/accept"),
-            Some(&token),
-            &serde_json::json!({}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // The domain rules run when the proposal is created: an URL that can
+    // never be accepted is refused immediately, not stored as actionable.
+    let (status, body) = oneshot_json(&app, post("/api/proposals", Some(&token), &bad_url)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(
         body["error"].as_str().expect("error").contains("http://"),
         "{body}"
@@ -727,11 +718,10 @@ async fn invalid_form_dates_and_urls_are_rejected_before_any_proposal() {
     let (_, proposals) = oneshot_json(&app, get("/api/proposals?status=pending")).await;
     assert_eq!(proposals.as_array().expect("proposals").len(), 1);
     let (_, all) = oneshot_json(&app, get("/api/proposals")).await;
-    assert!(all.as_array().expect("proposals").iter().any(|view| {
-        view["proposal"]["status"] == "failed"
-            && view["proposal"]["title"]
-                .as_str()
-                .is_some_and(|title| title.contains("Source invalide"))
+    assert!(all.as_array().expect("proposals").iter().all(|view| {
+        !view["proposal"]["title"]
+            .as_str()
+            .is_some_and(|title| title.contains("Source invalide"))
     }));
 }
 
@@ -1551,4 +1541,45 @@ async fn media_route_accepts_bodies_above_the_generic_write_limit() {
     let request = multipart_request(&uri, &token, "grand.pdf", "application/pdf", &pdf);
     let (status, view) = oneshot_json(&app, request).await;
     assert_eq!(status, StatusCode::CREATED, "{view}");
+}
+
+#[tokio::test]
+async fn requests_without_a_token_do_not_exhaust_the_legitimate_quota() {
+    let harness = harness().await;
+    let app = router(Arc::clone(&harness.application));
+    let token = write_token(&app).await;
+    for _ in 0..121 {
+        let _ = oneshot_json(
+            &app,
+            post("/api/proposals", None, &person_mutation("Sans jeton")),
+        )
+        .await;
+    }
+    let (status, body) = oneshot_json(
+        &app,
+        post(
+            "/api/proposals",
+            Some(&token),
+            &person_mutation("Avec jeton"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn chat_with_an_unknown_conversation_is_a_404_not_a_stream() {
+    let harness = harness().await;
+    let app = chat_app(&harness);
+    let token = write_token(&app).await;
+    let (status, _, body) = oneshot_text(
+        &app,
+        post(
+            "/api/chat",
+            Some(&token),
+            &serde_json::json!({"message": "bonjour", "conversation_id": "inconnue"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }

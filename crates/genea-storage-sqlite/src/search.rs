@@ -92,8 +92,8 @@ pub fn run(connection: &Connection, request: &SearchRequest) -> Result<Page<Sear
         .query_map(
             params![
                 pattern,
-                i64::from(request.page.limit),
-                i64::from(request.page.offset)
+                i64::from(request.page.limit()),
+                i64::from(request.page.offset())
             ],
             |row| {
                 Ok((

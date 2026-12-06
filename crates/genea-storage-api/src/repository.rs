@@ -139,7 +139,7 @@ impl WriteBatch {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.operations.is_empty()
+        self.operations.is_empty() && self.audit.is_empty()
     }
 }
 
@@ -164,7 +164,8 @@ impl PersonFilter {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventFilter {
     pub person_id: Option<PersonId>,
-    pub kind: Option<String>,
+    /// Typed, so a misspelt kind cannot silently match nothing.
+    pub kind: Option<genea_domain::EventKind>,
     pub text: Option<String>,
 }
 
@@ -216,6 +217,29 @@ pub struct StoreSnapshot {
     pub sources: Vec<Source>,
     pub assertions: Vec<Assertion>,
     pub media: Vec<Media>,
+    /// Media → target associations. They live outside the media payload, so
+    /// a snapshot without them would silently lose every attachment.
+    #[serde(default)]
+    pub media_links: Vec<MediaLink>,
+}
+
+/// One association between a media object and the entity it documents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaLink {
+    pub media_id: MediaId,
+    pub target: MediaTarget,
+}
+
+impl StoreSnapshot {
+    /// Targets of one media object, in snapshot order.
+    #[must_use]
+    pub fn targets_of(&self, media: &MediaId) -> Vec<MediaTarget> {
+        self.media_links
+            .iter()
+            .filter(|link| &link.media_id == media)
+            .map(|link| link.target.clone())
+            .collect()
+    }
 }
 
 /// Contract for structured genealogical storage.

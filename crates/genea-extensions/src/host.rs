@@ -37,6 +37,9 @@ pub struct ExtensionHost {
     next_id: u64,
     request_timeout: Duration,
     initialized: bool,
+    /// Set after a timeout: the response stream is no longer in a known
+    /// state, so the process is killed and every later request refused.
+    poisoned: bool,
 }
 
 impl std::fmt::Debug for ExtensionHost {
@@ -117,6 +120,7 @@ impl ExtensionHost {
             next_id: 1,
             request_timeout: DEFAULT_TIMEOUT,
             initialized: false,
+            poisoned: false,
         })
     }
 
@@ -261,14 +265,24 @@ impl ExtensionHost {
     /// Sends a request and waits for the matching response. Notifications from
     /// the extension are ignored.
     pub async fn request(&mut self, method: &str, params: Value) -> ExtensionResult<Value> {
-        let duration = self.request_timeout;
-        match timeout(duration, self.request_inner(method, params)).await {
-            Ok(result) => result,
-            Err(_) => Err(ExtensionError::Timeout(format!(
-                "{method} ({})",
+        if self.poisoned {
+            return Err(ExtensionError::Protocol(format!(
+                "l'extension {} a été arrêtée après un délai dépassé ; relancez-la",
                 self.manifest.id
-            ))),
+            )));
         }
+        let duration = self.request_timeout;
+        if let Ok(result) = timeout(duration, self.request_inner(method, params)).await {
+            return result;
+        }
+        // The cancelled read may have consumed part of a response, and a late
+        // answer would be mistaken for the next one.
+        self.poisoned = true;
+        let _ = self.child.start_kill();
+        Err(ExtensionError::Timeout(format!(
+            "{method} ({})",
+            self.manifest.id
+        )))
     }
 
     async fn request_inner(&mut self, method: &str, params: Value) -> ExtensionResult<Value> {

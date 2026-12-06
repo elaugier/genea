@@ -246,7 +246,7 @@ impl FakeProvider {
             }
         }
         if result
-            .pointer("/proposal/id")
+            .pointer("/data/proposal_id")
             .and_then(Value::as_str)
             .is_some()
         {
@@ -370,9 +370,14 @@ impl Intent {
 
 fn extract_name(input: &str, prefixes: &[&str]) -> String {
     let lower = input.to_lowercase();
+    // The command may be preceded by a polite preamble (« Peux-tu créer une
+    // personne nommée Zoé »): take what follows the phrase wherever it is,
+    // never the whole sentence.
     for prefix in prefixes {
-        if lower.starts_with(prefix) {
-            return clean_name(&input[prefix.len()..]);
+        if let Some(position) = lower.find(prefix)
+            && let Some(rest) = input.get(position + prefix.len()..)
+        {
+            return clean_name(rest);
         }
     }
     clean_name(input)

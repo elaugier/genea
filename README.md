@@ -177,6 +177,7 @@ anglaises et exerce le pipeline complet (outils, propositions, audit).
 | `genea import gedcom <fichier>` | importe un GEDCOM 5.x (sous-ensemble, voir ci-dessous) |
 | `genea import json <fichier>` | restaure un export JSON genea versionné |
 | `genea backup <destination>` | sauvegarde cohérente de SQLite |
+| `genea media-gc [--apply]` | liste, puis supprime avec `--apply`, les fichiers médias que plus rien ne référence |
 | `genea restore <sauvegarde> --yes` | restaure une sauvegarde validée, après confirmation |
 | `genea support-bundle <fichier.json>` | écrit un diagnostic relisable sans contenu généalogique |
 | `genea ext list/call` | lit ou exécute une extension approuvée |
@@ -201,7 +202,7 @@ Commandes explicites (aucune IA requise) :
 /fichiers                  ouvre l’import, l’export et la sauvegarde
 /sources                    liste des sources
 /propositions               toutes les propositions
-/accepter [id]              accepte une proposition
+/accepter [id] [PURGER]     accepte une proposition (PURGER pour une purge)
 /rejeter [id]               rejette une proposition
 /nouveau <nom>              crée une personne (action humaine directe)
 /relation <parent|conjoint|fratrie> <a> <b> [nature]
@@ -568,8 +569,9 @@ purge ne modifie ni les sauvegardes ni les exports déjà créés.
   (ADR 0007). Les imports de fichiers demandent leur propre confirmation.
   Le téléversement web d'images/PDF écrit d'abord les
   octets dans le magasin adressé par contenu, crée une proposition, puis
-  n'enregistre les métadonnées et le lien qu'après acceptation ; les blobs
-  rejetés ne sont pas encore nettoyés automatiquement.
+  n'enregistre les métadonnées et le lien qu'après acceptation ; les octets
+  d'une proposition rejetée sont supprimés, et `genea media-gc` nettoie les
+  fichiers orphelins restants.
 - L'orchestrateur consomme le streaming des fournisseurs qui le déclarent
   (`ai.streaming`) : les tours de conversation passent par `stream`, les
   deltas sont exposés via `Orchestrator::chat_streaming`. La CLI et l'onglet

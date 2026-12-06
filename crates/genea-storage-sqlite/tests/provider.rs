@@ -9,6 +9,19 @@ use genea_storage_api::{
 };
 use genea_storage_sqlite::SqliteStore;
 
+/// The store refuses a mutation without an audit entry.
+fn audited(mut batch: WriteBatch) -> WriteBatch {
+    batch.audit(AuditEntry::new(
+        now(),
+        "test",
+        "test.write",
+        genea_domain::EntityKind::Person,
+        "test",
+        serde_json::Value::Null,
+    ));
+    batch
+}
+
 fn now() -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp")
 }
@@ -77,7 +90,7 @@ async fn data_survives_reopening_the_database() {
             id.as_str(),
             serde_json::json!({}),
         ));
-        store.commit(batch).await.expect("commit");
+        store.commit(audited(batch)).await.expect("commit");
     }
     let reopened = SqliteStore::open(&path).expect("reopen");
     let person = reopened
@@ -128,7 +141,7 @@ async fn a_failed_batch_rolls_back_everything_including_audit() {
         id.as_str(),
         serde_json::json!({}),
     ));
-    assert!(store.commit(batch).await.is_err());
+    assert!(store.commit(audited(batch)).await.is_err());
     assert!(store.get_person(&id).await.expect("get").is_none());
     assert!(
         store.recent_audit(10).await.expect("audit").is_empty(),
@@ -153,7 +166,7 @@ async fn search_is_accent_and_case_insensitive() {
     .expect("person");
     let mut batch = WriteBatch::new();
     batch.push(WriteOp::InsertPerson(person));
-    store.commit(batch).await.expect("commit");
+    store.commit(audited(batch)).await.expect("commit");
 
     let hits = store
         .search(&SearchRequest::new("eloise noel"))
@@ -198,7 +211,7 @@ async fn archived_rows_are_hidden_from_active_reads_but_present_in_snapshot() {
     .expect("person");
     let mut batch = WriteBatch::new();
     batch.push(WriteOp::InsertPerson(person));
-    store.commit(batch).await.expect("insert");
+    store.commit(audited(batch)).await.expect("insert");
 
     let mut archived = store.get_person(&id).await.expect("get").expect("person");
     archived.archived_at = Some(now());
@@ -209,7 +222,7 @@ async fn archived_rows_are_hidden_from_active_reads_but_present_in_snapshot() {
         person: archived,
         expected_revision: 1,
     });
-    store.commit(batch).await.expect("archive update");
+    store.commit(audited(batch)).await.expect("archive update");
 
     let active = store
         .list_people(&PersonFilter::default(), PageRequest::first(10))
@@ -245,7 +258,8 @@ async fn physical_delete_requires_the_exact_revision() {
     let store = SqliteStore::open_in_memory().expect("open");
     store.migrate().await.expect("migrate");
     let id = PersonId::new("revisioned-delete-person").expect("id");
-    let person = Person::new(
+    // Only an archived row can be physically deleted.
+    let mut person = Person::new(
         id.clone(),
         vec![PersonName::simple("Personne Révisionnée").expect("name")],
         None,
@@ -253,16 +267,17 @@ async fn physical_delete_requires_the_exact_revision() {
         now(),
     )
     .expect("person");
+    person.archived_at = Some(now());
     let mut batch = WriteBatch::new();
     batch.push(WriteOp::InsertPerson(person));
-    store.commit(batch).await.expect("insert");
+    store.commit(audited(batch)).await.expect("insert");
 
     let mut stale = WriteBatch::new();
     stale.push(WriteOp::DeletePerson {
         id: id.clone(),
         expected_revision: 99,
     });
-    assert!(store.commit(stale).await.is_err());
+    assert!(store.commit(audited(stale)).await.is_err());
     assert!(store.get_person(&id).await.expect("get").is_some());
 
     let mut current = WriteBatch::new();
@@ -270,6 +285,87 @@ async fn physical_delete_requires_the_exact_revision() {
         id: id.clone(),
         expected_revision: 1,
     });
-    store.commit(current).await.expect("delete at revision");
+    store
+        .commit(audited(current))
+        .await
+        .expect("delete at revision");
+    assert!(store.get_person(&id).await.expect("get").is_none());
+}
+
+#[tokio::test]
+async fn stats_on_an_uninitialised_store_report_schema_version_zero() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let stats = store.stats().await.expect("stats before migrate");
+    assert_eq!(stats.schema_version, 0);
+    assert_eq!(stats.people, 0);
+}
+
+#[tokio::test]
+async fn like_wildcards_in_a_person_filter_are_literal() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    store.migrate().await.expect("migrate");
+    let mut batch = WriteBatch::new();
+    for (id, name) in [("w1", "John Martin"), ("w2", "Jehn 100% Martin")] {
+        batch.push(WriteOp::InsertPerson(
+            Person::new(
+                PersonId::new(id).expect("id"),
+                vec![PersonName::simple(name).expect("name")],
+                None,
+                None,
+                now(),
+            )
+            .expect("person"),
+        ));
+    }
+    store.commit(audited(batch)).await.expect("insert");
+    let count = |text: &'static str| {
+        let store = &store;
+        async move {
+            store
+                .list_people(&PersonFilter::text(text), PageRequest::default())
+                .await
+                .expect("list")
+                .total
+        }
+    };
+    assert_eq!(count("%").await, 1, "`%` matches only the literal percent");
+    assert_eq!(
+        count("J_hn").await,
+        0,
+        "`_` is not a single-character joker"
+    );
+    assert_eq!(count("martin").await, 2);
+}
+
+#[tokio::test]
+async fn a_message_for_an_unknown_conversation_is_not_found() {
+    use genea_storage_api::{ConversationStore, Message};
+
+    let store = SqliteStore::open_in_memory().expect("open");
+    store.migrate().await.expect("migrate");
+    let error = store
+        .append_message(&Message::user("m1", "absente", "bonjour", now()))
+        .await
+        .expect_err("unknown conversation");
+    assert!(error.is_not_found(), "{error}");
+}
+
+#[tokio::test]
+async fn a_mutation_without_an_audit_entry_is_refused() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    store.migrate().await.expect("migrate");
+    let id = PersonId::new("unaudited").expect("id");
+    let mut batch = WriteBatch::new();
+    batch.push(WriteOp::InsertPerson(
+        Person::new(
+            id.clone(),
+            vec![PersonName::simple("Sans Trace").expect("name")],
+            None,
+            None,
+            now(),
+        )
+        .expect("person"),
+    ));
+    assert!(store.commit(batch).await.is_err());
     assert!(store.get_person(&id).await.expect("get").is_none());
 }

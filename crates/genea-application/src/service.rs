@@ -36,10 +36,7 @@ use crate::ui::{UiBus, UiEvent};
 
 /// Length of a normal page when an interface asks for "everything" in a
 /// bounded view. Callers can paginate for more.
-const DEFAULT_PAGE: PageRequest = PageRequest {
-    limit: 500,
-    offset: 0,
-};
+const DEFAULT_PAGE: PageRequest = PageRequest::first(PageRequest::MAX_LIMIT);
 
 /// Longest ancestor/descendant path rendered by the MVP tree view.
 const DEFAULT_DEPTH: u32 = 3;
@@ -201,6 +198,13 @@ impl Application {
         self
     }
 
+    /// Current time of the injected clock, for callers that build records
+    /// outside the service (demo data, conversation messages).
+    #[must_use]
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
     #[must_use]
     pub fn ui(&self) -> &UiBus {
         &self.ui
@@ -273,21 +277,22 @@ impl Application {
     /// untouched: they are separate historical claims.
     pub async fn update_person(&self, command: UpdatePerson, actor: &Actor) -> AppResult<Person> {
         let mut person = self.require_person(&command.id).await?;
-        if person.revision != command.expected_revision {
-            return Err(ApplicationError::Conflict(format!(
-                "révision obsolète pour {} : attendue {}, actuelle {}",
-                person.id, command.expected_revision, person.revision
-            )));
-        }
+        ensure_expected_revision(
+            person.revision,
+            command.expected_revision,
+            EntityKind::Person,
+            person.id.as_str(),
+        )?;
         if command.changes.names.is_empty() {
             return Err(ApplicationError::InvalidInput(
                 "une personne doit avoir au moins un nom".to_owned(),
             ));
         }
+        let now = self.clock.now();
         person.names = command.changes.names;
         person.sex = command.changes.sex;
         person.notes = command.changes.notes;
-        person.touch(self.clock.now());
+        person.touch(now);
         person.validate()?;
 
         let mut batch = WriteBatch::new();
@@ -296,7 +301,7 @@ impl Application {
             expected_revision: command.expected_revision,
         });
         batch.audit(AuditEntry::new(
-            self.clock.now(),
+            now,
             actor.as_str(),
             "person.update",
             EntityKind::Person,
@@ -762,9 +767,7 @@ impl Application {
             )));
         }
 
-        let (blockers, media_unlinks) = self
-            .purge_scan(&snapshot, command.kind, &command.id)
-            .await?;
+        let (blockers, media_unlinks) = Self::purge_scan(&snapshot, command.kind, &command.id)?;
         if !blockers.is_empty() {
             return Err(ApplicationError::Conflict(format!(
                 "purge impossible tant que des données y font référence : {}",
@@ -838,19 +841,15 @@ impl Application {
         Ok(())
     }
 
-    async fn purge_scan(
-        &self,
-        snapshot: &StoreSnapshot,
-        kind: EntityKind,
-        id: &str,
-    ) -> AppResult<(Vec<String>, Vec<(MediaId, MediaTarget)>)> {
-        let mut media_targets = Vec::new();
-        for media in &snapshot.media {
-            media_targets.push((
-                media.id.clone(),
-                self.repository.targets_for_media(&media.id).await?,
-            ));
-        }
+    /// Dependencies blocking a purge, and the media links to remove with it.
+    fn purge_scan(snapshot: &StoreSnapshot, kind: EntityKind, id: &str) -> AppResult<PurgePlan> {
+        // The links come from the same snapshot as the rows: no query per
+        // media, and no window between the two reads.
+        let media_targets: Vec<(MediaId, Vec<MediaTarget>)> = snapshot
+            .media
+            .iter()
+            .map(|media| (media.id.clone(), snapshot.targets_of(&media.id)))
+            .collect();
         let target_kind = match kind {
             EntityKind::Person => Some("person"),
             EntityKind::Event => Some("event"),
@@ -960,32 +959,29 @@ impl Application {
         }
         let summaries = self.load_summaries(needed.into_iter().collect()).await?;
 
+        let events_total = events_page.total;
+        let relationships_total = relationships_page.total;
         let events = events_page
             .items
-            .into_iter()
-            .map(|event| EventView {
-                participants: event
-                    .participants
-                    .iter()
-                    .filter_map(|participant| {
-                        summaries.get(participant.person_id.as_str()).cloned()
-                    })
-                    .collect(),
-                event,
-            })
+            .iter()
+            .map(|event| participants_or_default(&summaries, event))
             .collect();
         let relationships = relationships_page
             .items
             .into_iter()
-            .map(|relationship| RelationshipView {
-                people: relationship
+            .map(|relationship| {
+                let people: Vec<PersonSummary> = relationship
                     .participants
                     .iter()
                     .filter_map(|participant| {
                         summaries.get(participant.person_id.as_str()).cloned()
                     })
-                    .collect(),
-                relationship,
+                    .collect();
+                RelationshipView {
+                    hidden_people: relationship.participants.len() - people.len(),
+                    people,
+                    relationship,
+                }
             })
             .collect();
 
@@ -995,6 +991,8 @@ impl Application {
             relationships,
             assertions,
             media,
+            events_total,
+            relationships_total,
         })
     }
 
@@ -1231,11 +1229,53 @@ impl Application {
         parsed: ParsedGedcom,
         skip_existing: bool,
     ) -> AppResult<ImportReport> {
+        let (batch, report) = self.plan_gedcom_import(&parsed, skip_existing).await?;
+        self.repository.commit(batch).await?;
+        for kind in [
+            EntityKind::Person,
+            EntityKind::Event,
+            EntityKind::Relationship,
+            EntityKind::Source,
+            EntityKind::Assertion,
+        ] {
+            self.ui.publish(UiEvent::DataChanged {
+                kind,
+                id: "gedcom-import".to_owned(),
+            });
+        }
+        info!(
+            people = report.imported.people,
+            events = report.imported.events,
+            relationships = report.imported.relationships,
+            sources = report.imported.sources,
+            assertions = report.imported.assertions,
+            skipped = report.skipped_existing,
+            "GEDCOM import committed"
+        );
+        Ok(report)
+    }
+
+    /// What [`Self::import_gedcom`] would write, without writing anything.
+    /// The simulation and the real import share one plan, so their counts
+    /// cannot diverge.
+    pub async fn gedcom_import_plan(
+        &self,
+        parsed: &ParsedGedcom,
+        skip_existing: bool,
+    ) -> AppResult<ImportReport> {
+        Ok(self.plan_gedcom_import(parsed, skip_existing).await?.1)
+    }
+
+    async fn plan_gedcom_import(
+        &self,
+        parsed: &ParsedGedcom,
+        skip_existing: bool,
+    ) -> AppResult<(WriteBatch, ImportReport)> {
         let now = self.clock.now();
         let actor = "import:gedcom";
         let mut batch = WriteBatch::new();
         let mut report = ImportReport {
-            warnings: parsed.warnings.len(),
+            warnings: parsed.stats.warnings,
             ..ImportReport::default()
         };
 
@@ -1331,30 +1371,7 @@ impl Application {
             ));
             report.imported.assertions += 1;
         }
-
-        self.repository.commit(batch).await?;
-        for kind in [
-            EntityKind::Person,
-            EntityKind::Event,
-            EntityKind::Relationship,
-            EntityKind::Source,
-            EntityKind::Assertion,
-        ] {
-            self.ui.publish(UiEvent::DataChanged {
-                kind,
-                id: "gedcom-import".to_owned(),
-            });
-        }
-        info!(
-            people = report.imported.people,
-            events = report.imported.events,
-            relationships = report.imported.relationships,
-            sources = report.imported.sources,
-            assertions = report.imported.assertions,
-            skipped = report.skipped_existing,
-            "GEDCOM import committed"
-        );
-        Ok(report)
+        Ok((batch, report))
     }
 
     // ----------------------------------------------------------- JSON import
@@ -1369,7 +1386,9 @@ impl Application {
     ) -> AppResult<JsonImportReport> {
         let prepared = crate::json_import::prepare(text)?;
         self.validate_json_import(&prepared).await?;
-        let mut warnings = self.validate_json_media_availability(&prepared).await?;
+        let mut warnings = self
+            .validate_json_media_availability(&prepared, skip_existing)
+            .await?;
         let mut report = JsonImportReport {
             imported: JsonImportStats {
                 people: prepared.file.people.len(),
@@ -1822,10 +1841,16 @@ impl Application {
     async fn validate_json_media_availability(
         &self,
         prepared: &PreparedJsonImport,
+        skip_existing: bool,
     ) -> AppResult<Vec<String>> {
         let mut local_only = 0_usize;
         for entry in &prepared.file.media {
             if prepared.media_bytes.contains_key(entry.media.id.as_str()) {
+                continue;
+            }
+            // A media row the import will skip needs no bytes: requiring them
+            // would make the preview refuse what the import accepts.
+            if skip_existing && self.repository.get_media(&entry.media.id).await?.is_some() {
                 continue;
             }
             let bytes = self.media.get(&entry.media.storage_key).await.map_err(|error| {
@@ -1854,14 +1879,22 @@ impl Application {
         if imported.contains(id.as_str()) {
             return Ok(true);
         }
-        Ok(self.repository.get_person(id).await?.is_some())
+        Ok(self
+            .repository
+            .get_person(id)
+            .await?
+            .is_some_and(|person| person.archived_at.is_none()))
     }
 
     async fn json_event_exists(&self, id: &EventId, imported: &HashSet<String>) -> AppResult<bool> {
         if imported.contains(id.as_str()) {
             return Ok(true);
         }
-        Ok(self.repository.get_event(id).await?.is_some())
+        Ok(self
+            .repository
+            .get_event(id)
+            .await?
+            .is_some_and(|event| event.archived_at.is_none()))
     }
 
     async fn json_source_exists(
@@ -1872,7 +1905,11 @@ impl Application {
         if imported.contains(id.as_str()) {
             return Ok(true);
         }
-        Ok(self.repository.get_source(id).await?.is_some())
+        Ok(self
+            .repository
+            .get_source(id)
+            .await?
+            .is_some_and(|source| source.archived_at.is_none()))
     }
 
     async fn json_media_exists(
@@ -1883,7 +1920,11 @@ impl Application {
         if imported.contains(id.as_str()) {
             return Ok(true);
         }
-        Ok(self.repository.get_media(id).await?.is_some())
+        Ok(self
+            .repository
+            .get_media(id)
+            .await?
+            .is_some_and(|media| media.archived_at.is_none()))
     }
 
     async fn json_subject_exists(
@@ -1901,7 +1942,11 @@ impl Application {
                 if relationships.contains(id.as_str()) {
                     Ok(true)
                 } else {
-                    Ok(self.repository.get_relationship(id).await?.is_some())
+                    Ok(self
+                        .repository
+                        .get_relationship(id)
+                        .await?
+                        .is_some_and(|relationship| relationship.archived_at.is_none()))
                 }
             }
             SubjectRef::Media(id) => self.json_media_exists(id, media).await,
@@ -2078,7 +2123,7 @@ impl Application {
             command.id.as_str(),
         )?;
         source.kind = command.changes.kind;
-        source.title = command.changes.title;
+        source.title = command.changes.title.trim().to_owned();
         source.archive_reference = command.changes.archive_reference;
         source.repository = command.changes.repository;
         source.description = command.changes.description;
@@ -2131,7 +2176,7 @@ impl Application {
             self.require_active_source(source_id).await?;
         }
         assertion.subject = command.changes.subject;
-        assertion.proposition = command.changes.proposition;
+        assertion.proposition = command.changes.proposition.trim().to_owned();
         assertion.status = command.changes.status;
         assertion.source_ids = command.changes.source_ids;
         assertion.author = command.changes.author;
@@ -2449,6 +2494,16 @@ impl Application {
         proposer: &Actor,
     ) -> AppResult<Proposal> {
         let now = self.clock.now();
+        // A proposal that can never be applied must not be stored and shown
+        // as actionable: the same domain rules as at acceptance run here.
+        if !proposer.may_propose() {
+            return Err(ApplicationError::InvalidInput(format!(
+                "acteur de proposition non reconnu : {}",
+                proposer.as_str()
+            )));
+        }
+        validate_mutation_shape(&mutation, now)?;
+        self.validate_mutation_references(&mutation).await?;
         let proposal = Proposal {
             id: self.ids.next_id(),
             conversation_id,
@@ -2480,25 +2535,45 @@ impl Application {
         &self,
         status: Option<ProposalStatus>,
     ) -> AppResult<Vec<ProposalView>> {
-        let page = self
-            .proposals
-            .list_proposals(status, PageRequest::first(100))
-            .await?;
-        page.items
-            .into_iter()
-            .map(|proposal| {
-                let mutation = Self::parse_proposal_mutation(&proposal)?;
-                Ok(ProposalView { proposal, mutation })
-            })
-            .collect()
+        Ok(self
+            .list_proposals_page(status, PageRequest::first(100))
+            .await?
+            .items)
+    }
+
+    pub async fn list_proposals_page(
+        &self,
+        status: Option<ProposalStatus>,
+        page: PageRequest,
+    ) -> AppResult<Page<ProposalView>> {
+        let page = self.proposals.list_proposals(status, page).await?;
+        Ok(Page {
+            total: page.total,
+            limit: page.limit,
+            offset: page.offset,
+            items: page.items.into_iter().map(Self::proposal_view).collect(),
+        })
     }
 
     pub async fn proposal(&self, id: &str) -> AppResult<Option<ProposalView>> {
-        let Some(proposal) = self.proposals.get_proposal(id).await? else {
-            return Ok(None);
+        Ok(self
+            .proposals
+            .get_proposal(id)
+            .await?
+            .map(Self::proposal_view))
+    }
+
+    /// One unreadable payload (older schema, removed variant) must not hide
+    /// every other proposal: it is listed without its mutation.
+    fn proposal_view(proposal: Proposal) -> ProposalView {
+        let mutation = match Self::parse_proposal_mutation(&proposal) {
+            Ok(mutation) => Some(mutation),
+            Err(error) => {
+                warn!(proposal = %proposal.id, %error, "unreadable proposal payload");
+                None
+            }
         };
-        let mutation = Self::parse_proposal_mutation(&proposal)?;
-        Ok(Some(ProposalView { proposal, mutation }))
+        ProposalView { proposal, mutation }
     }
 
     /// Resolves a person-creation proposal from this conversation only. The creation audit
@@ -2596,6 +2671,9 @@ impl Application {
                 } else {
                     (ProposalStatus::Failed, "proposal.fail")
                 };
+                let failed_staging = (status == ProposalStatus::Failed)
+                    .then(|| Self::parse_proposal_mutation(&proposal).ok())
+                    .flatten();
                 if let Err(status_error) = self
                     .transition_proposal(id, ProposalStatus::Applying, status)
                     .await
@@ -2613,6 +2691,9 @@ impl Application {
                 {
                     warn!(proposal = id, error = %audit_error, "failed proposal application not audited");
                 }
+                if let Some(ProposedMutation::CreateMedia(staged)) = failed_staging {
+                    self.discard_staged_blob(&staged.storage_key).await;
+                }
                 self.ui.publish(UiEvent::DataChanged {
                     kind: EntityKind::Proposal,
                     id: id.to_owned(),
@@ -2620,6 +2701,122 @@ impl Application {
                 Err(error)
             }
         }
+    }
+
+    /// Entities a new record would point to must exist when it is proposed: a
+    /// mistyped identifier is reported to the proposer, instead of producing
+    /// a pending card that can only fail at acceptance.
+    async fn validate_mutation_references(&self, mutation: &ProposedMutation) -> AppResult<()> {
+        match mutation {
+            ProposedMutation::CreateEvent(command) => {
+                for participant in &command.participants {
+                    self.require_person(&participant.person_id).await?;
+                }
+            }
+            ProposedMutation::CreateRelationship(command) => {
+                for participant in &command.participants {
+                    self.require_person(&participant.person_id).await?;
+                }
+            }
+            ProposedMutation::CreateAssertion(command) => {
+                self.ensure_subject_exists(&command.subject).await?;
+                for source_id in &command.source_ids {
+                    self.require_active_source(source_id).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Storage keys that something still needs: every media row (trash
+    /// included) and every media proposal still awaiting a decision.
+    async fn referenced_media_keys(&self) -> AppResult<HashSet<String>> {
+        let mut keys: HashSet<String> = self
+            .repository
+            .snapshot()
+            .await?
+            .media
+            .into_iter()
+            .map(|media| media.storage_key)
+            .collect();
+        for status in [ProposalStatus::Pending, ProposalStatus::Applying] {
+            let mut offset = 0;
+            loop {
+                let page = self
+                    .proposals
+                    .list_proposals(Some(status), PageRequest::new(500, offset))
+                    .await?;
+                let fetched = u32::try_from(page.items.len()).unwrap_or(u32::MAX);
+                for proposal in &page.items {
+                    if let Ok(ProposedMutation::CreateMedia(staged)) =
+                        Self::parse_proposal_mutation(proposal)
+                    {
+                        keys.insert(staged.storage_key);
+                    }
+                }
+                offset = offset.saturating_add(fetched);
+                if fetched == 0 || u64::from(offset) >= page.total {
+                    break;
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Removes bytes staged for a media proposal that will never be applied
+    /// (creation failed, proposal rejected or failed), unless a media row or
+    /// another open proposal uses the same content. Best effort: a leftover
+    /// blob is reclaimed later by [`Self::collect_media_garbage`].
+    pub async fn discard_staged_blob(&self, storage_key: &str) {
+        match self.referenced_media_keys().await {
+            Ok(keys) if !keys.contains(storage_key) => {
+                if let Err(error) = self.media.delete(storage_key).await {
+                    warn!(storage_key, %error, "staged media blob not removed");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => warn!(storage_key, %error, "staged media blob not checked"),
+        }
+    }
+
+    /// Finds the stored objects that no media row and no open proposal
+    /// references, and deletes them when `apply` is set.
+    pub async fn collect_media_garbage(
+        &self,
+        apply: bool,
+        actor: &Actor,
+    ) -> AppResult<MediaGarbageReport> {
+        let referenced = self.referenced_media_keys().await?;
+        let unreferenced: Vec<String> = self
+            .media
+            .list_keys()
+            .await?
+            .into_iter()
+            .filter(|key| !referenced.contains(key))
+            .collect();
+        let mut deleted = 0;
+        if apply {
+            for key in &unreferenced {
+                if self.media.delete(key).await? {
+                    deleted += 1;
+                }
+            }
+            if deleted > 0 {
+                self.record_audit(
+                    actor,
+                    "media.gc",
+                    EntityKind::Media,
+                    "store",
+                    serde_json::json!({"deleted": deleted}),
+                )
+                .await?;
+            }
+        }
+        Ok(MediaGarbageReport {
+            unreferenced,
+            deleted,
+        })
     }
 
     async fn transition_proposal(
@@ -2662,6 +2859,11 @@ impl Application {
             serde_json::json!({"title": proposal.title}),
         )
         .await?;
+        // Bytes staged for a rejected media proposal have no owner left.
+        if let Ok(ProposedMutation::CreateMedia(staged)) = Self::parse_proposal_mutation(&proposal)
+        {
+            self.discard_staged_blob(&staged.storage_key).await;
+        }
         self.ui.publish(UiEvent::DataChanged {
             kind: EntityKind::Proposal,
             id: id.to_owned(),
@@ -2758,6 +2960,10 @@ impl Application {
         self.tree(root, DEFAULT_DEPTH).await
     }
 
+    /// Builds the tree around `root`. `depth` is the number of generations
+    /// followed upwards and downwards through filiation; spouses and siblings
+    /// of each person reached that way are included, but not their own
+    /// spouses and siblings.
     pub async fn tree(&self, root: &PersonId, depth: u32) -> AppResult<TreeView> {
         let root_person = self.require_person(root).await?;
         let root_summary = self.summary_with_events(&root_person).await?;
@@ -2773,10 +2979,10 @@ impl Application {
         let mut edges = BTreeMap::new();
         let mut expanded = HashSet::new();
         let mut queue = VecDeque::new();
-        queue.push_back((root_person.id.clone(), 0_i32, depth, depth));
+        queue.push_back((root_person.id.clone(), 0_i32, depth, depth, false));
         let mut truncated = false;
 
-        while let Some((person_id, generation, up_left, down_left)) = queue.pop_front() {
+        while let Some((person_id, generation, up_left, down_left, lateral)) = queue.pop_front() {
             if !expanded.insert(person_id.to_string()) {
                 continue;
             }
@@ -2834,6 +3040,15 @@ impl Application {
                                 true,
                             )
                         }
+                        // `depth` bounds filiation. Unions and siblings do not
+                        // consume it, so they are followed one step only:
+                        // otherwise `tree(root, 1)` would walk the whole
+                        // connected component through marriages.
+                        (
+                            RelationshipKind::Spousal { .. } | RelationshipKind::Sibling { .. },
+                            _,
+                            _,
+                        ) if lateral => continue,
                         (RelationshipKind::Spousal { kind }, _, _) => (
                             generation,
                             up_left,
@@ -2895,14 +3110,29 @@ impl Application {
                         generation: other_generation,
                     },
                 );
-                queue.push_back((person.id.clone(), other_generation, next_up, next_down));
+                queue.push_back((
+                    person.id.clone(),
+                    other_generation,
+                    next_up,
+                    next_down,
+                    !directed,
+                ));
             }
         }
 
+        // An edge is recorded before its target is resolved; drop those whose
+        // target was truncated away or is hidden (archived), so every edge
+        // returned joins two returned nodes.
+        let edges = edges
+            .into_values()
+            .filter(|edge: &TreeEdge| {
+                nodes.contains_key(&edge.from) && nodes.contains_key(&edge.to)
+            })
+            .collect();
         Ok(TreeView {
             root: root_summary,
             nodes: nodes.into_values().collect(),
-            edges: edges.into_values().collect(),
+            edges,
             truncated,
         })
     }
@@ -2934,6 +3164,7 @@ impl Application {
             )
             .await?;
 
+        let total = page.total;
         let mut needed = HashSet::new();
         for event in &page.items {
             for participant in &event.participants {
@@ -2963,6 +3194,7 @@ impl Application {
             subject,
             entries,
             undated,
+            total,
         })
     }
 
@@ -2991,8 +3223,15 @@ impl Application {
         let snapshot = self.repository.snapshot().await?;
         let mut media = Vec::new();
         let mut encoded_size = 0usize;
+        let mut targets_by_media: HashMap<MediaId, Vec<MediaTarget>> = HashMap::new();
+        for link in snapshot.media_links {
+            targets_by_media
+                .entry(link.media_id)
+                .or_default()
+                .push(link.target);
+        }
         for medium in snapshot.media {
-            let targets = self.repository.targets_for_media(&medium.id).await?;
+            let targets = targets_by_media.remove(&medium.id).unwrap_or_default();
             let data_base64 = if include_media_bytes {
                 let expected = usize::try_from(medium.byte_size).unwrap_or(usize::MAX);
                 if encoded_size.saturating_add(expected.div_ceil(3).saturating_mul(4))
@@ -3104,13 +3343,15 @@ impl Application {
 }
 
 fn participants_or_default(summaries: &HashMap<String, PersonSummary>, event: &Event) -> EventView {
+    let participants: Vec<PersonSummary> = event
+        .participants
+        .iter()
+        .filter_map(|participant| summaries.get(participant.person_id.as_str()).cloned())
+        .collect();
     EventView {
+        hidden_participants: event.participants.len() - participants.len(),
         event: event.clone(),
-        participants: event
-            .participants
-            .iter()
-            .filter_map(|participant| summaries.get(participant.person_id.as_str()).cloned())
-            .collect(),
+        participants,
     }
 }
 
@@ -3193,6 +3434,114 @@ fn portable_export_too_large() -> ApplicationError {
     ApplicationError::InvalidInput(
         "la sauvegarde dépasse la limite de l’interface web ; utilisez l’export JSON de la CLI avec --include-media".to_owned(),
     )
+}
+
+/// Checks everything about a proposed mutation that does not depend on the
+/// stored data: the domain constructors run on a throw-away copy. References
+/// to other entities and revisions are checked at acceptance.
+fn validate_mutation_shape(mutation: &ProposedMutation, now: DateTime<Utc>) -> AppResult<()> {
+    const PLACEHOLDER: &str = "validation";
+    let person = |command: &NewPerson| -> AppResult<()> {
+        if command.names.is_empty() {
+            return Err(ApplicationError::InvalidInput(
+                "une personne doit avoir au moins un nom".to_owned(),
+            ));
+        }
+        Person::new(
+            PersonId::from_trusted(PLACEHOLDER),
+            command.names.clone(),
+            command.sex.clone(),
+            command.notes.clone(),
+            now,
+        )?;
+        Ok(())
+    };
+    let event = |command: &NewEvent| -> AppResult<()> {
+        Event::new(
+            EventId::from_trusted(PLACEHOLDER),
+            command.kind.clone(),
+            command.date.clone(),
+            command.place.clone(),
+            command.participants.clone(),
+            command.description.clone(),
+            now,
+        )?;
+        Ok(())
+    };
+    let relationship = |command: &NewRelationship| -> AppResult<()> {
+        Relationship::new(
+            RelationshipId::from_trusted(PLACEHOLDER),
+            command.kind.clone(),
+            command.participants.clone(),
+            command.start_date.clone(),
+            command.end_date.clone(),
+            command.notes.clone(),
+            now,
+        )?;
+        Ok(())
+    };
+    let source = |command: &NewSource| -> AppResult<()> {
+        let mut source = Source::new(
+            SourceId::from_trusted(PLACEHOLDER),
+            command.kind.clone(),
+            command.title.clone(),
+            now,
+        )?;
+        source
+            .archive_reference
+            .clone_from(&command.archive_reference);
+        source.repository.clone_from(&command.repository);
+        source.description.clone_from(&command.description);
+        source.url.clone_from(&command.url);
+        source
+            .consultation_notes
+            .clone_from(&command.consultation_notes);
+        source.validate()?;
+        Ok(())
+    };
+    let assertion = |command: &NewAssertion| -> AppResult<()> {
+        Assertion::new(
+            AssertionId::from_trusted(PLACEHOLDER),
+            command.subject.clone(),
+            command.proposition.clone(),
+            command.status,
+            command.source_ids.clone(),
+            command.author.clone(),
+            command.confidence,
+            now,
+        )?;
+        Ok(())
+    };
+    match mutation {
+        ProposedMutation::CreatePerson(command) => person(command),
+        ProposedMutation::UpdatePerson(command) => person(&command.changes),
+        ProposedMutation::CreateEvent(command) => event(command),
+        ProposedMutation::UpdateEvent(command) => event(&command.changes),
+        ProposedMutation::CreateRelationship(command) => relationship(command),
+        ProposedMutation::UpdateRelationship(command) => relationship(&command.changes),
+        ProposedMutation::CreateSource(command) => source(command),
+        ProposedMutation::UpdateSource(command) => source(&command.changes),
+        ProposedMutation::CreateAssertion(command) => assertion(command),
+        ProposedMutation::UpdateAssertion(command) => assertion(&command.changes),
+        ProposedMutation::CreateMedia(_)
+        | ProposedMutation::UpdateMedia(_)
+        | ProposedMutation::ArchiveEntity(_)
+        | ProposedMutation::RestoreEntity(_)
+        | ProposedMutation::PurgeEntity(_)
+        | ProposedMutation::DeletePerson(_) => Ok(()),
+    }
+}
+
+/// Blocking dependencies and media links found before a purge.
+type PurgePlan = (Vec<String>, Vec<(MediaId, MediaTarget)>);
+
+/// Outcome of [`Application::collect_media_garbage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MediaGarbageReport {
+    /// Keys held by the store that nothing references.
+    pub unreferenced: Vec<String>,
+    /// Objects actually deleted (0 for a dry run).
+    pub deleted: usize,
 }
 
 /// Recognises, from its binary signature, a media type that may be staged by a

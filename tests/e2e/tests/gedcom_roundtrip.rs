@@ -39,13 +39,19 @@ async fn exported_gedcom_round_trips_into_a_fresh_store() {
     seed_demo(&source).await.expect("seed demo");
 
     let (text, warnings) = source.export_gedcom().await.expect("export gedcom");
-    // The demo contains two sibling relationships, which GEDCOM does not
-    // describe; everything else must convert without complaint.
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(
+    // The demo contains two sibling relationships and one media file, which
+    // GEDCOM does not describe: each loss is reported, nothing else is.
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert_eq!(
         warnings
             .iter()
-            .all(|warning| warning.contains("ne décrit pas « sibling")),
+            .filter(|warning| warning.contains("ne décrit pas « sibling"))
+            .count(),
+        2,
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|warning| warning.contains("média")),
         "{warnings:?}"
     );
     assert!(text.starts_with("0 HEAD"));
@@ -111,5 +117,4 @@ async fn exported_gedcom_round_trips_into_a_fresh_store() {
             .iter()
             .any(|view| view.event.kind.code().contains("birth"))
     );
-    let _ = directory.keep();
 }

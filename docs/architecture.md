@@ -168,6 +168,12 @@ matérialiser la corbeille sans casser les clés étrangères.
 - SQLite est configuré en WAL, `foreign_keys = ON`, `synchronous = NORMAL`.
 - Chaque entité porte une `revision` monotone. Les mises à jour fournissent
   `expected_revision` ; une valeur obsolète renvoie un conflit.
+- Le stockage refuse un lot de mutations sans entrée d'audit, et refuse de
+  supprimer physiquement une ligne qui n'est pas archivée : ces deux garanties
+  ne dépendent pas du service appelant.
+- Les propositions gardent leur `conversation_id` après suppression de la
+  conversation : la piste de revue survit à l'historique de discussion, la
+  colonne n'a donc volontairement pas de clé étrangère.
 - La suppression ordinaire est un archivage logique audité. La purge physique
   est séparée : elle exige une entité déjà archivée, la révision exacte, la
   confirmation textuelle `PURGER` (saisie à l'acceptation lorsqu'il s'agit
