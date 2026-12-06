@@ -401,8 +401,12 @@ fn extension_approval_is_persisted_and_bound_to_the_exact_bytes() {
         "approved call failed: {}",
         String::from_utf8_lossy(&approved.stderr)
     );
+    // Same layout as `config::data_directory` for the overridden HOME /
+    // LOCALAPPDATA / XDG_DATA_HOME of the test harness.
     let registry = directory.join(if cfg!(windows) {
         "data-dir/Genea/extension-approvals.json"
+    } else if cfg!(target_os = "macos") {
+        "data-dir/Library/Application Support/Genea/extension-approvals.json"
     } else {
         "data-dir/genea/extension-approvals.json"
     });
