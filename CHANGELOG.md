@@ -14,6 +14,15 @@ versions sémantiques une fois publié.
 - Chiffrement applicatif différé ; recommandation documentée de BitLocker/FileVault/LUKS.
 - Documentation utilisateur destinée à être versionnée puis publiée via GitHub Pages.
 
+### Corrigé (revue de code, stockage et architecture)
+
+- Recherche : les colonnes dérivées (`search_text`, `date_sort`, …) sont reconstruisibles — nouvelle méthode `reindex` du contrat de stockage et commande `genea reindex` ; une base peuplée avant une correction de normalisation est signalée au démarrage au lieu de rester silencieusement introuvable.
+- Sauvegarde : `genea backup` écrit un répertoire composite (base `SQLite` cohérente + octets des médias + `manifest.json`) au lieu de la seule base — une restauration ne laisse plus chaque `Media` pointer vers des octets absents ; `genea restore` accepte le répertoire composite (et restaure les médias, en sautant ceux déjà présents) comme l'ancien fichier `.db`.
+- Imports : la règle `skip_existing` est implémentée une seule fois (`filter_json_import`) et partagée entre l'aperçu et l'import JSON, qui ne peuvent plus diverger ; un test compare les deux rapports sur le même fichier.
+- Arbre : parcours par vagues avec lectures groupées (`relationships_for_people`, `events_for_people`, `people_by_ids` dans le contrat de stockage) — trois allers-retours par vague au lieu de trois par nœud.
+- Architecture : les accesseurs de ports `repository()`/`media_store()` sont relégués aux tests (`#[doc(hidden)]`) ; le web, la CLI, la TUI et l'orchestrateur passent par des méthodes de service (`media_bytes` refuse désormais les médias archivés, `schema_version`, `list_sources`, `recent_audit`, `get_source`, `stage_media`, `media_target_exists`).
+- Interface : les imports publient `UiEvent::BulkChanged { kind }` au lieu d'un `DataChanged` avec un identifiant synthétique (`gedcom-import`) qu'aucun consommateur ne pouvait recharger.
+
 ### Corrigé (revue de code, décisions de conception)
 
 - Domaine : les messages de validation sont en français, comme le reste des erreurs visibles (ils alimentent directement la TUI et le web) ; `revision` passe en `u64` — la saturation à `u32::MAX` ne peut plus faire taire la détection de conflit.

@@ -672,13 +672,7 @@ async fn source_attach(context: &ToolContext<'_>, arguments: &Value) -> ToolResu
         ),
     };
 
-    if context
-        .application
-        .repository()
-        .get_source(&source_id)
-        .await?
-        .is_none()
-    {
+    if context.application.get_source(&source_id).await?.is_none() {
         return Err(ToolError::NotFound(format!(
             "source introuvable : {source_id}"
         )));

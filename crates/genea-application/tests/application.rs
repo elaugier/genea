@@ -18,7 +18,7 @@ struct Harness {
     application: Application,
     store: Arc<SqliteStore>,
     media: Arc<LocalMediaStore>,
-    _directory: TempDir,
+    directory: TempDir,
 }
 
 async fn harness() -> Harness {
@@ -41,7 +41,7 @@ async fn harness() -> Harness {
         application,
         store,
         media,
-        _directory: directory,
+        directory,
     }
 }
 
@@ -1730,4 +1730,99 @@ async fn a_filiation_cycle_is_rejected() {
         .create_relationship(parent(&alice, &celia), &Actor::user())
         .await
         .expect("non cyclic filiation");
+}
+
+#[tokio::test]
+async fn composite_backup_carries_database_and_media_bytes() {
+    let harness = harness().await;
+    seed_demo(&harness.application).await.expect("seed demo");
+
+    let destination = harness.directory.path().join("backup");
+    let report = harness
+        .application
+        .backup(&destination)
+        .await
+        .expect("composite backup");
+
+    assert!(report.database.is_file(), "database copy must exist");
+    assert!(destination.join("manifest.json").is_file());
+    assert!(report.media_files >= 1, "the demo seeds one media");
+    assert!(report.media_bytes > 0);
+
+    // Every media key of the store must round-trip byte-for-byte through the
+    // backup layout.
+    for key in harness.media.list_keys().await.expect("list keys") {
+        let backed_up = destination.join("media").join(&key);
+        assert!(backed_up.is_file(), "missing media in backup: {key}");
+        assert_eq!(
+            std::fs::read(&backed_up).expect("read backup blob"),
+            harness.media.get(&key).await.expect("read store blob"),
+            "backup blob must be byte-identical for {key}"
+        );
+    }
+
+    // The destination is protected against overwriting, like the bare-file
+    // backup before it.
+    let error = harness
+        .application
+        .backup(&destination)
+        .await
+        .expect_err("existing destination must be refused");
+    assert!(error.to_string().contains("existe"));
+}
+
+/// AP-20: preview and import derive their counts from the same filter, so the
+/// promised numbers and the applied numbers must agree on the same file —
+/// both on an empty store and on a store that already holds the entities.
+#[tokio::test]
+async fn json_preview_and_import_reports_agree_with_skip_existing() {
+    let source = harness().await;
+    seed_demo(&source.application).await.expect("seed demo");
+    let json = source
+        .application
+        .export_json_with_media(true)
+        .await
+        .expect("portable export");
+
+    // Empty store: nothing skipped, identical counts.
+    let restored = harness().await;
+    let preview = restored
+        .application
+        .json_preview(&json, true)
+        .await
+        .expect("preview");
+    let report = restored
+        .application
+        .import_json(&json, true)
+        .await
+        .expect("import");
+    assert_eq!(preview.imported.people, report.imported.people);
+    assert_eq!(preview.imported.events, report.imported.events);
+    assert_eq!(
+        preview.imported.relationships,
+        report.imported.relationships
+    );
+    assert_eq!(preview.imported.sources, report.imported.sources);
+    assert_eq!(preview.imported.assertions, report.imported.assertions);
+    assert_eq!(preview.imported.media, report.imported.media);
+    assert_eq!(preview.imported.media_links, report.imported.media_links);
+    assert_eq!(preview.skipped_existing, report.skipped_existing);
+
+    // Reimport over the same data: both paths must promise and apply zero
+    // imports with the same skipped total.
+    let preview = restored
+        .application
+        .json_preview(&json, true)
+        .await
+        .expect("preview over existing");
+    let report = restored
+        .application
+        .import_json(&json, true)
+        .await
+        .expect("reimport");
+    assert_eq!(preview.skipped_existing, report.skipped_existing);
+    assert_eq!(preview.imported.people, 0);
+    assert_eq!(report.imported.people, 0);
+    assert_eq!(preview.imported.media_links, report.imported.media_links);
+    assert_eq!(preview.skipped_existing, 44);
 }

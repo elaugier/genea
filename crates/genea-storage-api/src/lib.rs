@@ -23,6 +23,6 @@ pub use page::{Page, PageRequest};
 pub use proposal::{Proposal, ProposalStatus, ProposalStore};
 pub use repository::{
     ArchivedEntity, AuditEntry, AuditRecord, EventFilter, GenealogyRepository, MediaLink,
-    PersonFilter, StoreSnapshot, StoreStats, WriteBatch, WriteOp,
+    PersonFilter, ReindexReport, StoreSnapshot, StoreStats, WriteBatch, WriteOp,
 };
 pub use search::{SearchHit, SearchProvider, SearchRequest};

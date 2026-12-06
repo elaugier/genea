@@ -145,15 +145,17 @@ enum Command {
         #[command(subcommand)]
         command: ImportCommand,
     },
-    /// Sauvegarde cohérente de la base `SQLite`.
+    /// Sauvegarde composite (base `SQLite` + médias) dans un nouveau répertoire.
     Backup { destination: PathBuf },
+    /// Reconstruit les colonnes de recherche dérivées après une mise à jour.
+    Reindex,
     /// Liste les fichiers médias que plus rien ne référence ; --apply les supprime.
     MediaGc {
         /// Supprime réellement les fichiers listés.
         #[arg(long)]
         apply: bool,
     },
-    /// Restaure une sauvegarde `SQLite` après validation explicite.
+    /// Restaure une sauvegarde (répertoire composite ou fichier `.db`) après validation explicite.
     Restore {
         source: PathBuf,
         /// Confirme le remplacement de la base courante.
@@ -461,6 +463,25 @@ async fn run(cli: Cli) -> Result<()> {
             let runtime = Runtime::build(&config).await?;
             cmd_import(&runtime, command, json_output).await
         }
+        Command::Reindex => {
+            let config = Config::load_optional(cli.config.as_deref())?;
+            let runtime = Runtime::build(&config).await?;
+            let report = runtime.application.reindex().await?;
+            if json_output {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Index reconstruit : {} personnes, {} événements, {} relations, {} sources, {} assertions, {} médias.",
+                    report.people,
+                    report.events,
+                    report.relationships,
+                    report.sources,
+                    report.assertions,
+                    report.media
+                );
+            }
+            Ok(())
+        }
         Command::MediaGc { apply } => {
             let config = Config::load_optional(cli.config.as_deref())?;
             let runtime = Runtime::build(&config).await?;
@@ -490,11 +511,16 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Backup { destination } => {
             let config = Config::load_optional(cli.config.as_deref())?;
             let runtime = Runtime::build(&config).await?;
-            runtime.application.backup(&destination).await?;
+            let report = runtime.application.backup(&destination).await?;
             if json_output {
-                print_json(&json!({"backup": destination}))?;
+                print_json(&json!({"backup": destination, "report": report}))?;
             } else {
-                println!("Sauvegarde écrite : {}", destination.display());
+                println!(
+                    "Sauvegarde écrite : {} ({} médias, {} octets).",
+                    destination.display(),
+                    report.media_files,
+                    report.media_bytes
+                );
             }
             Ok(())
         }
@@ -624,6 +650,28 @@ async fn cmd_init(explicit: Option<&Path>, demo: bool, json_output: bool) -> Res
     Ok(())
 }
 
+/// Every regular file under `root`, recursively, in stable order. Media
+/// keys use forward slashes internally but the backup layout mirrors the
+/// store layout on disk, so path components are copied as-is.
+fn walkdir_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .with_context(|| format!("lecture de {}", directory.display()))?
+        {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 async fn validate_restore_source(source: &Path) -> Result<u32> {
     if !source.is_file() {
         bail!("sauvegarde introuvable : {}", source.display());
@@ -659,18 +707,34 @@ async fn cmd_restore(config: &Config, source: &Path, yes: bool, json_output: boo
             "restauration refusée : arrêtez genea, vérifiez la sauvegarde puis relancez avec --yes"
         );
     }
+    // A composite backup is a directory holding `genea.db`, `manifest.json`
+    // and a `media/` tree; a plain `.db` file stays accepted for backups
+    // written before the composite format existed.
+    let composite = source.is_dir();
+    let db_source = if composite {
+        let database = source.join("genea.db");
+        if !database.is_file() {
+            bail!(
+                "le répertoire de sauvegarde ne contient pas genea.db : {}",
+                source.display()
+            );
+        }
+        database
+    } else {
+        source.to_path_buf()
+    };
     let target = config.storage.database.clone();
     // Compare resolved paths: `./data/genea.db` and `data/genea.db` are the
     // same file, and restoring a database over itself would destroy it.
     if let (Ok(resolved_source), Ok(resolved_target)) = (
-        std::fs::canonicalize(source),
+        std::fs::canonicalize(&db_source),
         std::fs::canonicalize(&target),
     ) && resolved_source == resolved_target
     {
         bail!("la sauvegarde et la base cible sont le même fichier");
     }
-    if !source.is_file() {
-        bail!("sauvegarde introuvable : {}", source.display());
+    if !db_source.is_file() {
+        bail!("sauvegarde introuvable : {}", db_source.display());
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
@@ -686,13 +750,44 @@ async fn cmd_restore(config: &Config, source: &Path, yes: bool, json_output: boo
         ),
         std::process::id()
     ));
-    std::fs::copy(source, &staged)
-        .with_context(|| format!("copie de {} vers {}", source.display(), staged.display()))?;
+    std::fs::copy(&db_source, &staged)
+        .with_context(|| format!("copie de {} vers {}", db_source.display(), staged.display()))?;
     let outcome = restore_staged(&target, &staged).await;
     if outcome.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
     let (schema_version, safety_backup) = outcome?;
+
+    // Restore the media bytes of a composite backup. Keys are
+    // content-addressed, so copying over an existing store is idempotent.
+    let mut media_restored = 0_u64;
+    if composite {
+        let media_source = source.join("media");
+        if media_source.is_dir() {
+            let media_target = &config.storage.media;
+            for entry in walkdir_files(&media_source)? {
+                let relative = entry
+                    .strip_prefix(&media_source)
+                    .expect("entry under media root")
+                    .to_path_buf();
+                let destination = media_target.join(&relative);
+                if destination.exists() {
+                    continue;
+                }
+                if let Some(parent) = destination.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&entry, &destination).with_context(|| {
+                    format!(
+                        "copie du média {} vers {}",
+                        entry.display(),
+                        destination.display()
+                    )
+                })?;
+                media_restored += 1;
+            }
+        }
+    }
 
     if json_output {
         print_json(&json!({
@@ -700,6 +795,7 @@ async fn cmd_restore(config: &Config, source: &Path, yes: bool, json_output: boo
             "source": source,
             "schema_version": schema_version,
             "safety_backup": safety_backup,
+            "media_restored": media_restored,
         }))?;
     } else {
         println!(
@@ -709,6 +805,9 @@ async fn cmd_restore(config: &Config, source: &Path, yes: bool, json_output: boo
         );
         if let Some(safety) = safety_backup {
             println!("Base précédente conservée : {}", safety.display());
+        }
+        if composite {
+            println!("{media_restored} média(s) restauré(s).");
         }
     }
     Ok(())
@@ -1111,7 +1210,6 @@ async fn cmd_sources(runtime: &Runtime, command: SourceCommand, json_output: boo
         SourceCommand::List { limit } => {
             let page = runtime
                 .application
-                .repository()
                 .list_sources(genea_storage_api::PageRequest::first(limit))
                 .await?;
             if json_output {

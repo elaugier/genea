@@ -369,3 +369,45 @@ async fn a_mutation_without_an_audit_entry_is_refused() {
     assert!(store.commit(batch).await.is_err());
     assert!(store.get_person(&id).await.expect("get").is_none());
 }
+
+#[tokio::test]
+async fn reindex_rebuilds_derived_columns_without_touching_revisions() {
+    use genea_storage_api::{SearchProvider, SearchRequest};
+    let store = SqliteStore::open_in_memory().expect("open");
+    store.migrate().await.expect("migrate");
+    let id = PersonId::new("reindex-p1").expect("id");
+    let person = Person::new(
+        id.clone(),
+        vec![PersonName::new("Éloïse Reindex", NameKind::Birth, true).expect("name")],
+        None,
+        None,
+        now(),
+    )
+    .expect("person");
+    let mut batch = WriteBatch::new();
+    batch.push(WriteOp::InsertPerson(person));
+    batch.audit(AuditEntry::new(
+        now(),
+        "test",
+        "person.create",
+        genea_domain::EntityKind::Person,
+        id.as_str(),
+        serde_json::json!({}),
+    ));
+    store.commit(audited(batch)).await.expect("commit");
+
+    let report = store.reindex().await.expect("reindex");
+    assert_eq!(report.people, 1);
+
+    // Search still relies on the rebuilt columns, the entity is unchanged.
+    let hits = store
+        .search(&SearchRequest::new("eloise reindex"))
+        .await
+        .expect("search");
+    assert!(
+        !hits.is_empty(),
+        "search after reindex must find the person"
+    );
+    let reloaded = store.get_person(&id).await.expect("get").expect("person");
+    assert_eq!(reloaded.revision, 1, "reindex must not bump revisions");
+}

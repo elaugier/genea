@@ -148,6 +148,15 @@ fn ensure_expected_revision(
     }
 }
 
+/// Outcome of a composite backup: where the database copy landed and how
+/// much media was exported alongside it.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupReport {
+    pub database: std::path::PathBuf,
+    pub media_files: u64,
+    pub media_bytes: u64,
+}
+
 pub struct Application {
     repository: Arc<dyn GenealogyRepository>,
     media: Arc<dyn MediaStore>,
@@ -210,14 +219,26 @@ impl Application {
         &self.ui
     }
 
+    /// Direct port access, reserved for integration tests: using it bypasses
+    /// the archive filter, the audit trail and `UiEvent` publication. New
+    /// callers must go through the service methods instead.
+    #[doc(hidden)]
     #[must_use]
     pub fn repository(&self) -> &Arc<dyn GenealogyRepository> {
         &self.repository
     }
 
+    /// See [`Self::repository`].
+    #[doc(hidden)]
     #[must_use]
     pub fn media_store(&self) -> &Arc<dyn MediaStore> {
         &self.media
+    }
+
+    /// Recomputes the derived search columns of the store; see
+    /// [`genea_storage_api::GenealogyRepository::reindex`].
+    pub async fn reindex(&self) -> AppResult<genea_storage_api::ReindexReport> {
+        Ok(self.repository.reindex().await?)
     }
 
     pub async fn migrate(&self) -> AppResult<u32> {
@@ -234,8 +255,53 @@ impl Application {
         Ok(())
     }
 
-    pub async fn backup(&self, destination: &std::path::Path) -> AppResult<()> {
-        Ok(self.repository.backup_to(destination).await?)
+    /// Composite backup: `destination` is a directory created by this call,
+    /// holding `genea.db` (a consistent `VACUUM INTO` copy), every media blob
+    /// under `media/` using the store's key layout, and a `manifest.json`.
+    /// Backing up the database alone would leave every `Media` record
+    /// pointing at bytes a restore could never bring back.
+    pub async fn backup(&self, destination: &std::path::Path) -> AppResult<BackupReport> {
+        if destination.exists() {
+            return Err(ApplicationError::InvalidInput(format!(
+                "la destination de sauvegarde existe déjà : {}",
+                destination.display()
+            )));
+        }
+        std::fs::create_dir_all(destination)?;
+        let database = destination.join("genea.db");
+        self.repository.backup_to(&database).await?;
+
+        let mut media_files = 0_u64;
+        let mut media_bytes = 0_u64;
+        for key in self.media.list_keys().await? {
+            let bytes = self.media.get(&key).await?;
+            let target = destination.join("media").join(&key);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            media_bytes += bytes.len() as u64;
+            std::fs::write(&target, &bytes)?;
+            media_files += 1;
+        }
+
+        let report = BackupReport {
+            database,
+            media_files,
+            media_bytes,
+        };
+        let manifest = serde_json::json!({
+            "format": "genea-backup",
+            "format_version": 1,
+            "media_files": report.media_files,
+            "media_bytes": report.media_bytes,
+        });
+        std::fs::write(
+            destination.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)
+                .map_err(|error| ApplicationError::Serialization(error.to_string()))?,
+        )?;
+        info!(path = %destination.display(), media_files, "composite backup written");
+        Ok(report)
     }
 
     // ---------------------------------------------------------------- people
@@ -1322,10 +1388,7 @@ impl Application {
             EntityKind::Source,
             EntityKind::Assertion,
         ] {
-            self.ui.publish(UiEvent::DataChanged {
-                kind,
-                id: "gedcom-import".to_owned(),
-            });
+            self.ui.publish(UiEvent::BulkChanged { kind });
         }
         info!(
             people = report.imported.people,
@@ -1466,6 +1529,85 @@ impl Application {
     /// Validates a JSON export and reports what would be imported. No entity
     /// and no media byte is written. `skip_existing` is reflected in the
     /// estimated counts so the CLI dry-run matches the real command.
+    /// Single implementation of the `skip_existing` rule for JSON imports:
+    /// entities whose id already exists are separated out and counted once.
+    /// Preview and import both derive their report from this partition, which
+    /// keeps the promised counts and the applied counts identical.
+    async fn filter_json_import(
+        &self,
+        prepared: &crate::json_import::PreparedJsonImport,
+        skip_existing: bool,
+    ) -> AppResult<(crate::json_import::JsonImportFile, u64)> {
+        let mut filtered = crate::json_import::JsonImportFile {
+            format: prepared.file.format.clone(),
+            format_version: prepared.file.format_version,
+            schema_version: prepared.file.schema_version,
+            generated_at: prepared.file.generated_at,
+            people: Vec::new(),
+            events: Vec::new(),
+            relationships: Vec::new(),
+            sources: Vec::new(),
+            assertions: Vec::new(),
+            media: Vec::new(),
+        };
+        let mut skipped = 0_u64;
+        for person in &prepared.file.people {
+            if skip_existing && self.repository.get_person(&person.id).await?.is_some() {
+                skipped += 1;
+            } else {
+                filtered.people.push(person.clone());
+            }
+        }
+        for event in &prepared.file.events {
+            if skip_existing && self.repository.get_event(&event.id).await?.is_some() {
+                skipped += 1;
+            } else {
+                filtered.events.push(event.clone());
+            }
+        }
+        for relationship in &prepared.file.relationships {
+            if skip_existing
+                && self
+                    .repository
+                    .get_relationship(&relationship.id)
+                    .await?
+                    .is_some()
+            {
+                skipped += 1;
+            } else {
+                filtered.relationships.push(relationship.clone());
+            }
+        }
+        for source in &prepared.file.sources {
+            if skip_existing && self.repository.get_source(&source.id).await?.is_some() {
+                skipped += 1;
+            } else {
+                filtered.sources.push(source.clone());
+            }
+        }
+        for assertion in &prepared.file.assertions {
+            if skip_existing
+                && self
+                    .repository
+                    .get_assertion(&assertion.id)
+                    .await?
+                    .is_some()
+            {
+                skipped += 1;
+            } else {
+                filtered.assertions.push(assertion.clone());
+            }
+        }
+        for entry in &prepared.file.media {
+            if skip_existing && self.repository.get_media(&entry.media.id).await?.is_some() {
+                skipped += 1;
+            } else {
+                filtered.media.push(entry.clone());
+            }
+        }
+        Ok((filtered, skipped))
+    }
+
     pub async fn json_preview(
         &self,
         text: &str,
@@ -1476,77 +1618,20 @@ impl Application {
         let mut warnings = self
             .validate_json_media_availability(&prepared, skip_existing)
             .await?;
+        let (filtered, skipped) = self.filter_json_import(&prepared, skip_existing).await?;
         let mut report = JsonImportReport {
             imported: JsonImportStats {
-                people: prepared.file.people.len(),
-                events: prepared.file.events.len(),
-                relationships: prepared.file.relationships.len(),
-                sources: prepared.file.sources.len(),
-                assertions: prepared.file.assertions.len(),
-                media: prepared.file.media.len(),
-                media_links: prepared
-                    .file
-                    .media
-                    .iter()
-                    .map(|entry| entry.targets.len())
-                    .sum(),
+                people: filtered.people.len(),
+                events: filtered.events.len(),
+                relationships: filtered.relationships.len(),
+                sources: filtered.sources.len(),
+                assertions: filtered.assertions.len(),
+                media: filtered.media.len(),
+                media_links: filtered.media.iter().map(|entry| entry.targets.len()).sum(),
             },
-            skipped_existing: 0,
+            skipped_existing: skipped,
             warnings: Vec::new(),
         };
-
-        if skip_existing {
-            for person in &prepared.file.people {
-                if self.repository.get_person(&person.id).await?.is_some() {
-                    report.skipped_existing += 1;
-                    report.imported.people = report.imported.people.saturating_sub(1);
-                }
-            }
-            for event in &prepared.file.events {
-                if self.repository.get_event(&event.id).await?.is_some() {
-                    report.skipped_existing += 1;
-                    report.imported.events = report.imported.events.saturating_sub(1);
-                }
-            }
-            for relationship in &prepared.file.relationships {
-                if self
-                    .repository
-                    .get_relationship(&relationship.id)
-                    .await?
-                    .is_some()
-                {
-                    report.skipped_existing += 1;
-                    report.imported.relationships = report.imported.relationships.saturating_sub(1);
-                }
-            }
-            for source in &prepared.file.sources {
-                if self.repository.get_source(&source.id).await?.is_some() {
-                    report.skipped_existing += 1;
-                    report.imported.sources = report.imported.sources.saturating_sub(1);
-                }
-            }
-            for assertion in &prepared.file.assertions {
-                if self
-                    .repository
-                    .get_assertion(&assertion.id)
-                    .await?
-                    .is_some()
-                {
-                    report.skipped_existing += 1;
-                    report.imported.assertions = report.imported.assertions.saturating_sub(1);
-                }
-            }
-            for entry in &prepared.file.media {
-                if self.repository.get_media(&entry.media.id).await?.is_some() {
-                    report.skipped_existing += 1;
-                    report.imported.media = report.imported.media.saturating_sub(1);
-                    report.imported.media_links = report
-                        .imported
-                        .media_links
-                        .saturating_sub(entry.targets.len());
-                }
-            }
-        }
         report.warnings.append(&mut warnings);
         Ok(report)
     }
@@ -1566,73 +1651,21 @@ impl Application {
         let actor = "import:json";
         let mut report = JsonImportReport::default();
 
-        let mut people = Vec::new();
-        for person in &prepared.file.people {
-            if skip_existing && self.repository.get_person(&person.id).await?.is_some() {
-                report.skipped_existing += 1;
-            } else {
-                people.push(person.clone());
-                report.imported.people += 1;
-            }
-        }
-        let mut events = Vec::new();
-        for event in &prepared.file.events {
-            if skip_existing && self.repository.get_event(&event.id).await?.is_some() {
-                report.skipped_existing += 1;
-            } else {
-                events.push(event.clone());
-                report.imported.events += 1;
-            }
-        }
-        let mut relationships = Vec::new();
-        for relationship in &prepared.file.relationships {
-            if skip_existing
-                && self
-                    .repository
-                    .get_relationship(&relationship.id)
-                    .await?
-                    .is_some()
-            {
-                report.skipped_existing += 1;
-            } else {
-                relationships.push(relationship.clone());
-                report.imported.relationships += 1;
-            }
-        }
-        let mut sources = Vec::new();
-        for source in &prepared.file.sources {
-            if skip_existing && self.repository.get_source(&source.id).await?.is_some() {
-                report.skipped_existing += 1;
-            } else {
-                sources.push(source.clone());
-                report.imported.sources += 1;
-            }
-        }
-        let mut assertions = Vec::new();
-        for assertion in &prepared.file.assertions {
-            if skip_existing
-                && self
-                    .repository
-                    .get_assertion(&assertion.id)
-                    .await?
-                    .is_some()
-            {
-                report.skipped_existing += 1;
-            } else {
-                assertions.push(assertion.clone());
-                report.imported.assertions += 1;
-            }
-        }
-        let mut media_entries = Vec::new();
-        for entry in &prepared.file.media {
-            if skip_existing && self.repository.get_media(&entry.media.id).await?.is_some() {
-                report.skipped_existing += 1;
-            } else {
-                media_entries.push(entry.clone());
-                report.imported.media += 1;
-                report.imported.media_links += entry.targets.len();
-            }
-        }
+        let (filtered, skipped) = self.filter_json_import(&prepared, skip_existing).await?;
+        report.skipped_existing = skipped;
+        report.imported.people = filtered.people.len();
+        report.imported.events = filtered.events.len();
+        report.imported.relationships = filtered.relationships.len();
+        report.imported.sources = filtered.sources.len();
+        report.imported.assertions = filtered.assertions.len();
+        report.imported.media = filtered.media.len();
+        report.imported.media_links = filtered.media.iter().map(|entry| entry.targets.len()).sum();
+        let people = filtered.people;
+        let events = filtered.events;
+        let relationships = filtered.relationships;
+        let sources = filtered.sources;
+        let assertions = filtered.assertions;
+        let media_entries = filtered.media;
 
         let mut staged_media = Vec::new();
         let mut created_keys: Vec<String> = Vec::new();
@@ -1790,10 +1823,7 @@ impl Application {
             EntityKind::Assertion,
             EntityKind::Media,
         ] {
-            self.ui.publish(UiEvent::DataChanged {
-                kind,
-                id: "json-import".to_owned(),
-            });
+            self.ui.publish(UiEvent::BulkChanged { kind });
         }
         info!(
             people = report.imported.people,
@@ -2491,16 +2521,58 @@ impl Application {
     }
 
     pub async fn media_bytes(&self, id: &genea_domain::MediaId) -> AppResult<(Media, Vec<u8>)> {
-        let media =
-            self.repository
-                .get_media(id)
-                .await?
-                .ok_or_else(|| ApplicationError::NotFound {
-                    kind: "média",
-                    id: id.to_string(),
-                })?;
+        let media = self
+            .repository
+            .get_media(id)
+            .await?
+            .filter(|media| media.archived_at.is_none())
+            .ok_or_else(|| ApplicationError::NotFound {
+                kind: "média",
+                id: id.to_string(),
+            })?;
         let bytes = self.media.get(&media.storage_key).await?;
         Ok((media, bytes))
+    }
+
+    /// Whether the target of a media link exists and is not archived.
+    pub async fn media_target_exists(&self, target: &MediaTarget) -> bool {
+        self.ensure_media_target(target).await.is_ok()
+    }
+
+    /// Stages media bytes in the content-addressed store without touching the
+    /// genealogical database. Used by upload flows that then propose the
+    /// `Media` record; an orphaned object can be garbage-collected.
+    pub async fn stage_media(
+        &self,
+        media: genea_storage_api::PutMedia,
+    ) -> AppResult<genea_storage_api::StoredObject> {
+        Ok(self.media.put(media).await?)
+    }
+
+    pub async fn schema_version(&self) -> AppResult<u32> {
+        Ok(self.repository.schema_version().await?)
+    }
+
+    pub async fn list_sources(
+        &self,
+        page: PageRequest,
+    ) -> AppResult<genea_storage_api::Page<genea_domain::Source>> {
+        Ok(self.repository.list_sources(page).await?)
+    }
+
+    pub async fn recent_audit(&self, limit: u32) -> AppResult<Vec<genea_storage_api::AuditRecord>> {
+        Ok(self.repository.recent_audit(limit).await?)
+    }
+
+    pub async fn get_source(
+        &self,
+        id: &genea_domain::SourceId,
+    ) -> AppResult<Option<genea_domain::Source>> {
+        Ok(self
+            .repository
+            .get_source(id)
+            .await?
+            .filter(|source| source.archived_at.is_none()))
     }
 
     async fn ensure_media_target(&self, target: &MediaTarget) -> AppResult<()> {
@@ -3074,8 +3146,17 @@ impl Application {
     /// spouses and siblings.
     pub async fn tree(&self, root: &PersonId, depth: u32) -> AppResult<TreeView> {
         let root_person = self.require_person(root).await?;
-        let root_summary = self.summary_with_events(&root_person).await?;
         let depth = depth.clamp(1, 8);
+
+        // Breadth-first by waves: every node of a wave is expanded with one
+        // batched relationship read, then the newcomers' people and events
+        // are fetched in one read each — three round-trips per wave instead
+        // of three per node.
+        let root_events = self
+            .repository
+            .events_for_people(std::slice::from_ref(&root_person.id))
+            .await?;
+        let root_summary = summary_from_events(&root_person, &root_events);
         let mut nodes: BTreeMap<String, TreeNode> = BTreeMap::new();
         nodes.insert(
             root_person.id.to_string(),
@@ -3090,140 +3171,214 @@ impl Application {
         queue.push_back((root_person.id.clone(), 0_i32, depth, depth, false));
         let mut truncated = false;
 
-        while let Some((person_id, generation, up_left, down_left, lateral)) = queue.pop_front() {
-            if !expanded.insert(person_id.to_string()) {
+        while !queue.is_empty() {
+            // The wave is everything queued so far: entries pushed while
+            // processing it form the next wave.
+            let wave: Vec<(PersonId, i32, u32, u32, bool)> = queue.drain(..).collect();
+            let mut wave_ids = Vec::new();
+            let mut wave_entries = Vec::new();
+            for entry in wave {
+                if expanded.insert(entry.0.to_string()) {
+                    wave_ids.push(entry.0.clone());
+                    wave_entries.push(entry);
+                }
+            }
+            if wave_entries.is_empty() {
                 continue;
             }
-            let relationships = self
-                .repository
-                .relationships_for_person(&person_id, DEFAULT_PAGE)
-                .await?;
-            for relationship in relationships.items {
-                let Some(current) = relationship
-                    .participants
-                    .iter()
-                    .find(|participant| participant.person_id == person_id)
-                else {
-                    continue;
-                };
-                let Some(other) = relationship
-                    .participants
-                    .iter()
-                    .find(|participant| participant.person_id != person_id)
-                else {
-                    continue;
-                };
 
-                let (other_generation, next_up, next_down, label, directed) =
-                    match (&relationship.kind, &current.role, &other.role) {
-                        (
-                            RelationshipKind::ParentChild { kind },
-                            RelationshipRole::Child,
-                            RelationshipRole::Parent,
-                        ) => {
-                            if up_left == 0 {
-                                continue;
-                            }
-                            (
-                                generation - 1,
-                                up_left - 1,
-                                down_left,
-                                format!("filiation ({})", kind_label(kind)),
-                                true,
-                            )
-                        }
-                        (
-                            RelationshipKind::ParentChild { kind },
-                            RelationshipRole::Parent,
-                            RelationshipRole::Child,
-                        ) => {
-                            if down_left == 0 {
-                                continue;
-                            }
-                            (
-                                generation + 1,
-                                up_left,
-                                down_left - 1,
-                                format!("filiation ({})", kind_label(kind)),
-                                true,
-                            )
-                        }
-                        // `depth` bounds filiation. Unions and siblings do not
-                        // consume it, so they are followed one step only:
-                        // otherwise `tree(root, 1)` would walk the whole
-                        // connected component through marriages.
-                        (
-                            RelationshipKind::Spousal { .. } | RelationshipKind::Sibling { .. },
-                            _,
-                            _,
-                        ) if lateral => continue,
-                        (RelationshipKind::Spousal { kind }, _, _) => (
-                            generation,
-                            up_left,
-                            down_left,
-                            format!("union ({})", kind_label(kind)),
-                            false,
-                        ),
-                        (RelationshipKind::Sibling { kind }, _, _) => (
-                            generation,
-                            up_left,
-                            down_left,
-                            format!("fratrie ({})", kind_label(kind)),
-                            false,
-                        ),
-                        _ => continue,
+            let wave_relationships = self.repository.relationships_for_people(&wave_ids).await?;
+            let mut by_person: HashMap<String, Vec<&genea_domain::Relationship>> = HashMap::new();
+            for relationship in &wave_relationships {
+                for participant in &relationship.participants {
+                    by_person
+                        .entry(participant.person_id.to_string())
+                        .or_default()
+                        .push(relationship);
+                }
+            }
+
+            // Newcomers in discovery order, deduplicated: the first wave
+            // entry that reaches a person decides its generation and
+            // remaining depth, exactly like the per-node traversal did.
+            let mut newcomers: Vec<TreeNewcomer> = Vec::new();
+            let mut newcomer_ids = HashSet::new();
+
+            for (person_id, generation, up_left, down_left, lateral) in &wave_entries {
+                let empty: Vec<&genea_domain::Relationship> = Vec::new();
+                let relationships = by_person.get(person_id.as_str()).unwrap_or(&empty);
+                for relationship in relationships {
+                    let Some(current) = relationship
+                        .participants
+                        .iter()
+                        .find(|participant| participant.person_id == *person_id)
+                    else {
+                        continue;
+                    };
+                    let Some(other) = relationship
+                        .participants
+                        .iter()
+                        .find(|participant| participant.person_id != *person_id)
+                    else {
+                        continue;
                     };
 
-                let edge_key = if directed {
-                    (
-                        if generation < other_generation {
-                            person_id.to_string()
-                        } else {
-                            other.person_id.to_string()
-                        },
-                        if generation < other_generation {
-                            other.person_id.to_string()
-                        } else {
-                            person_id.to_string()
-                        },
-                        label.clone(),
-                    )
-                } else {
-                    let mut ends = [person_id.to_string(), other.person_id.to_string()];
-                    ends.sort();
-                    (ends[0].clone(), ends[1].clone(), label.clone())
-                };
-                edges.entry(edge_key).or_insert(TreeEdge {
-                    from: person_id.to_string(),
-                    to: other.person_id.to_string(),
-                    kind: relationship.kind.code(),
-                    label,
-                });
+                    let (other_generation, next_up, next_down, label, directed) =
+                        match (&relationship.kind, &current.role, &other.role) {
+                            (
+                                RelationshipKind::ParentChild { kind },
+                                RelationshipRole::Child,
+                                RelationshipRole::Parent,
+                            ) => {
+                                if *up_left == 0 {
+                                    continue;
+                                }
+                                (
+                                    generation - 1,
+                                    up_left - 1,
+                                    *down_left,
+                                    format!("filiation ({})", kind_label(kind)),
+                                    true,
+                                )
+                            }
+                            (
+                                RelationshipKind::ParentChild { kind },
+                                RelationshipRole::Parent,
+                                RelationshipRole::Child,
+                            ) => {
+                                if *down_left == 0 {
+                                    continue;
+                                }
+                                (
+                                    generation + 1,
+                                    *up_left,
+                                    down_left - 1,
+                                    format!("filiation ({})", kind_label(kind)),
+                                    true,
+                                )
+                            }
+                            // `depth` bounds filiation. Unions and siblings do not
+                            // consume it, so they are followed one step only:
+                            // otherwise `tree(root, 1)` would walk the whole
+                            // connected component through marriages.
+                            (
+                                RelationshipKind::Spousal { .. } | RelationshipKind::Sibling { .. },
+                                _,
+                                _,
+                            ) if *lateral => continue,
+                            (RelationshipKind::Spousal { kind }, _, _) => (
+                                *generation,
+                                *up_left,
+                                *down_left,
+                                format!("union ({})", kind_label(kind)),
+                                false,
+                            ),
+                            (RelationshipKind::Sibling { kind }, _, _) => (
+                                *generation,
+                                *up_left,
+                                *down_left,
+                                format!("fratrie ({})", kind_label(kind)),
+                                false,
+                            ),
+                            _ => continue,
+                        };
 
-                if nodes.contains_key(other.person_id.as_str()) {
-                    continue;
+                    let edge_key = if directed {
+                        (
+                            if *generation < other_generation {
+                                person_id.to_string()
+                            } else {
+                                other.person_id.to_string()
+                            },
+                            if *generation < other_generation {
+                                other.person_id.to_string()
+                            } else {
+                                person_id.to_string()
+                            },
+                            label.clone(),
+                        )
+                    } else {
+                        let mut ends = [person_id.to_string(), other.person_id.to_string()];
+                        ends.sort();
+                        (ends[0].clone(), ends[1].clone(), label.clone())
+                    };
+                    edges.entry(edge_key).or_insert(TreeEdge {
+                        from: person_id.to_string(),
+                        to: other.person_id.to_string(),
+                        kind: relationship.kind.code(),
+                        label,
+                    });
+
+                    if nodes.contains_key(other.person_id.as_str())
+                        || !newcomer_ids.insert(other.person_id.to_string())
+                    {
+                        continue;
+                    }
+                    newcomers.push(TreeNewcomer {
+                        id: other.person_id.clone(),
+                        generation: other_generation,
+                        next_up,
+                        next_down,
+                        lateral: !directed,
+                    });
                 }
+            }
+
+            if newcomers.is_empty() {
+                continue;
+            }
+
+            // One read for the people, one for their events, however many
+            // newcomers the wave discovered.
+            let newcomer_id_list: Vec<PersonId> = newcomers
+                .iter()
+                .map(|newcomer| newcomer.id.clone())
+                .collect();
+            let people = self.repository.people_by_ids(&newcomer_id_list).await?;
+            let visible: HashMap<String, genea_domain::Person> = people
+                .into_iter()
+                .filter(|person| person.archived_at.is_none())
+                .map(|person| (person.id.to_string(), person))
+                .collect();
+            let events = self.repository.events_for_people(&newcomer_id_list).await?;
+            let mut events_by_person: HashMap<String, Vec<genea_domain::Event>> = HashMap::new();
+            for event in events {
+                let mut targets = HashSet::new();
+                for participant in &event.participants {
+                    targets.insert(participant.person_id.to_string());
+                }
+                for target in targets {
+                    events_by_person
+                        .entry(target)
+                        .or_default()
+                        .push(event.clone());
+                }
+            }
+
+            for newcomer in newcomers {
                 if nodes.len() >= MAX_TREE_NODES {
                     truncated = true;
-                    continue;
+                    break;
                 }
-                let Some(person) = self.get_person(&other.person_id).await? else {
+                let Some(person) = visible.get(newcomer.id.as_str()) else {
                     continue;
                 };
-                let summary = self.summary_with_events(&person).await?;
+                let empty: Vec<genea_domain::Event> = Vec::new();
+                let person_events = events_by_person.get(newcomer.id.as_str()).unwrap_or(&empty);
+                let summary = summary_from_events(person, person_events);
                 nodes.insert(
                     person.id.to_string(),
                     TreeNode {
                         person: summary,
-                        generation: other_generation,
+                        generation: newcomer.generation,
                     },
                 );
                 queue.push_back((
                     person.id.clone(),
-                    other_generation,
-                    next_up,
-                    next_down,
-                    !directed,
+                    newcomer.generation,
+                    newcomer.next_up,
+                    newcomer.next_down,
+                    newcomer.lateral,
                 ));
             }
         }
@@ -3430,24 +3585,39 @@ impl Application {
     }
 
     async fn summary_with_events(&self, person: &Person) -> AppResult<PersonSummary> {
-        let mut summary = PersonSummary::from_person(person);
         let events = self
             .repository
             .events_for_person(&person.id, DEFAULT_PAGE)
             .await?;
-        for event in events.items {
-            match event.kind {
-                genea_domain::EventKind::Birth if summary.birth.is_none() => {
-                    summary.birth = event.date.as_ref().map(ToString::to_string);
-                }
-                genea_domain::EventKind::Death if summary.death.is_none() => {
-                    summary.death = event.date.as_ref().map(ToString::to_string);
-                }
-                _ => {}
-            }
-        }
-        Ok(summary)
+        Ok(summary_from_events(person, &events.items))
     }
+}
+
+/// A node discovered while expanding a tree wave, queued for the next one.
+struct TreeNewcomer {
+    id: PersonId,
+    generation: i32,
+    next_up: u32,
+    next_down: u32,
+    lateral: bool,
+}
+
+/// Birth/death dates of a person, picked from events already in memory.
+/// Shared by the per-person summary path and the batched tree traversal.
+fn summary_from_events(person: &Person, events: &[genea_domain::Event]) -> PersonSummary {
+    let mut summary = PersonSummary::from_person(person);
+    for event in events {
+        match event.kind {
+            genea_domain::EventKind::Birth if summary.birth.is_none() => {
+                summary.birth = event.date.as_ref().map(ToString::to_string);
+            }
+            genea_domain::EventKind::Death if summary.death.is_none() => {
+                summary.death = event.date.as_ref().map(ToString::to_string);
+            }
+            _ => {}
+        }
+    }
+    summary
 }
 
 fn participants_or_default(summaries: &HashMap<String, PersonSummary>, event: &Event) -> EventView {

@@ -176,7 +176,8 @@ anglaises et exerce le pipeline complet (outils, propositions, audit).
 | `genea export gedcom [-o fichier]` | exporte les données au format GEDCOM 5.5.1 |
 | `genea import gedcom <fichier>` | importe un GEDCOM 5.x (sous-ensemble, voir ci-dessous) |
 | `genea import json <fichier>` | restaure un export JSON genea versionné |
-| `genea backup <destination>` | sauvegarde cohérente de SQLite |
+| `genea backup <destination>` | sauvegarde composite (base + médias) dans un nouveau répertoire |
+| `genea reindex` | reconstruit les colonnes de recherche dérivées |
 | `genea media-gc [--apply]` | liste, puis supprime avec `--apply`, les fichiers médias que plus rien ne référence |
 | `genea restore <sauvegarde> --yes` | restaure une sauvegarde validée, après confirmation |
 | `genea support-bundle <fichier.json>` | écrit un diagnostic relisable sans contenu généalogique |
@@ -393,10 +394,14 @@ data/media/<xx>/<sha256>
   les octets des médias en base64 pour produire un fichier portable.
 - `genea import json` restaure ce format en transaction atomique ; `--dry-run`
   valide sans écrire et `--skip-existing` ignore les entités déjà présentes.
-- `genea backup <fichier>` utilise la sauvegarde SQLite pour produire une copie
-  cohérente même pendant une écriture ; `genea restore <fichier> --yes` remplace
-  la base après validation et conserve la base précédente dans une copie
-  `*.pre-restore-*.bak`.
+- `genea backup <répertoire>` crée une sauvegarde composite : copie SQLite
+  cohérente même pendant une écriture (`genea.db`), octets de tous les médias
+  (`media/`) et un `manifest.json`. `genea restore <sauvegarde> --yes` accepte
+  ce répertoire — les médias absents du magasin y sont recopiés — comme un
+  ancien fichier `.db` seul, remplace la base après validation et conserve la
+  base précédente dans une copie `*.pre-restore-*.bak`.
+- `genea reindex` reconstruit les colonnes de recherche dérivées à partir des
+  contenus stockés, après une mise à jour qui corrige la normalisation.
 - Chaque écriture est un `WriteBatch` atomique : opérations et entrées d'audit
   sont validées dans la même transaction.
 - Les mises à jour utilisent un numéro de révision ; une révision attendue

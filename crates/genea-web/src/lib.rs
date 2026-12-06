@@ -309,7 +309,7 @@ async fn stylesheet() -> Response {
 
 async fn health(State(web): State<Arc<WebState>>) -> Result<Json<serde_json::Value>, ApiError> {
     let application = &web.application;
-    let schema_version = application.repository().schema_version().await?;
+    let schema_version = application.schema_version().await?;
     Ok(Json(json!({
         "status": "ok",
         "schema_version": schema_version,
@@ -419,7 +419,7 @@ async fn sources(
 ) -> Result<Json<Page<genea_domain::Source>>, ApiError> {
     let application = &web.application;
     let page = PageRequest::new(query.limit.unwrap_or(200), query.offset.unwrap_or(0));
-    Ok(Json(application.repository().list_sources(page).await?))
+    Ok(Json(application.list_sources(page).await?))
 }
 
 async fn trash(
@@ -517,7 +517,6 @@ async fn audit(
     let application = &web.application;
     Ok(Json(
         application
-            .repository()
             .recent_audit(query.limit.unwrap_or(50).clamp(1, 500))
             .await?,
     ))
@@ -529,12 +528,9 @@ async fn media(
 ) -> Result<Response, ApiError> {
     let application = &web.application;
     let id = MediaId::new(&id).map_err(|e| ApiError::invalid_id(&e))?;
-    let media = application
-        .repository()
-        .get_media(&id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("média", id.as_str()))?;
-    let bytes = application.media_store().get(&media.storage_key).await?;
+    // `media_bytes` applies the archive filter: bytes of an archived media
+    // are as unreachable as its record.
+    let (media, bytes) = application.media_bytes(&id).await?;
     // Only a type on the display allowlist, and confirmed by the bytes
     // themselves, is rendered in the application origin. Everything else is a
     // download of opaque bytes, whatever the stored metadata claims.
@@ -733,26 +729,7 @@ fn media_kind_from_query(value: Option<&str>) -> Result<MediaKind, ApiError> {
 }
 
 async fn ensure_media_target_exists(web: &WebState, target: &MediaTarget) -> Result<(), ApiError> {
-    let repository = web.application.repository();
-    let exists = match target {
-        MediaTarget::Person(id) => repository
-            .get_person(id)
-            .await?
-            .is_some_and(|person| person.archived_at.is_none()),
-        MediaTarget::Event(id) => repository
-            .get_event(id)
-            .await?
-            .is_some_and(|event| event.archived_at.is_none()),
-        MediaTarget::Source(id) => repository
-            .get_source(id)
-            .await?
-            .is_some_and(|source| source.archived_at.is_none()),
-        MediaTarget::Assertion(id) => repository
-            .get_assertion(id)
-            .await?
-            .is_some_and(|assertion| assertion.archived_at.is_none()),
-    };
-    if exists {
+    if web.application.media_target_exists(target).await {
         Ok(())
     } else {
         Err(ApiError::not_found(target.kind(), target.id()))
@@ -825,8 +802,7 @@ async fn propose_media(
 
     let stored = web
         .application
-        .media_store()
-        .put(genea_storage_api::PutMedia {
+        .stage_media(genea_storage_api::PutMedia {
             file_name: file_name.clone(),
             mime_type: mime_type.clone(),
             bytes,

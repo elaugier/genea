@@ -149,12 +149,17 @@ async fn demo_chat_proposal_export_and_backup_round_trip() {
         .expect("media bytes");
     assert!(!bytes.is_empty());
 
-    // The SQLite online backup is a readable database with the same counts.
-    let backup = harness.directory.path().join("backup.db");
+    // The composite backup is a directory whose database copy is readable
+    // with the same counts, and which carries the media bytes.
+    let backup = harness.directory.path().join("backup");
     harness.application.backup(&backup).await.expect("backup");
-    let backup_store = SqliteStore::open(&backup).expect("open backup");
+    let backup_store = SqliteStore::open(backup.join("genea.db")).expect("open backup");
     let backup_stats = backup_store.stats().await.expect("backup stats");
     assert_eq!(backup_stats.people, 10);
+    assert!(
+        backup.join("media").is_dir(),
+        "backup must carry media bytes"
+    );
 
     // Data survives closing and reopening the primary database.
     drop(harness.orchestrator);

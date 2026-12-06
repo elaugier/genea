@@ -183,8 +183,11 @@ fn export_and_backup_produce_usable_files() {
     assert_eq!(export["people"].as_array().expect("people").len(), 9);
 
     project.run_ok(&["backup", backup_path.to_str().expect("backup path")]);
-    assert!(backup_path.is_file());
-    assert!(std::fs::metadata(&backup_path).expect("metadata").len() > 0);
+    // A composite backup is a directory: consistent database plus media bytes.
+    let database = backup_path.join("genea.db");
+    assert!(database.is_file());
+    assert!(std::fs::metadata(&database).expect("metadata").len() > 0);
+    assert!(backup_path.join("manifest.json").is_file());
 }
 
 #[test]

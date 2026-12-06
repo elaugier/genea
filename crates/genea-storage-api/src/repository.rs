@@ -247,10 +247,28 @@ impl StoreSnapshot {
 /// Deliberately narrow and entity-oriented. Providers implement atomic
 /// batches, optimistic concurrency, pagination, referential integrity and
 /// audit persistence. They do not contain domain rules.
+/// Rows rebuilt per table by [`GenealogyRepository::reindex`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ReindexReport {
+    pub people: u64,
+    pub events: u64,
+    pub relationships: u64,
+    pub sources: u64,
+    pub assertions: u64,
+    pub media: u64,
+}
+
 #[async_trait]
 pub trait GenealogyRepository: Send + Sync {
     /// Applies pending migrations and returns the new schema version.
     async fn migrate(&self) -> Result<u32>;
+
+    /// Recomputes every derived column (`search_text`, `date_sort`, …) from
+    /// the stored payloads. These columns are written once at insert/update
+    /// time; when the normalisation logic is corrected, rows written before
+    /// stay silently unsearchable until a reindex. Revisions, timestamps and
+    /// the audit log are untouched: this is a rewrite of redundant data.
+    async fn reindex(&self) -> Result<ReindexReport>;
 
     /// Current schema version (0 when the store is not initialised).
     async fn schema_version(&self) -> Result<u32>;
@@ -273,6 +291,56 @@ pub trait GenealogyRepository: Send + Sync {
         person: &PersonId,
         page: PageRequest,
     ) -> Result<Page<Relationship>>;
+
+    /// Every relationship involving at least one of `people`, deduplicated.
+    /// The default loops over the per-person contract; backends with cheaper
+    /// `IN` queries override it so tree-like traversals do not pay one
+    /// round-trip per node.
+    async fn relationships_for_people(&self, people: &[PersonId]) -> Result<Vec<Relationship>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut relationships = Vec::new();
+        for person in people {
+            let page = self
+                .relationships_for_person(person, PageRequest::first(PageRequest::MAX_LIMIT))
+                .await?;
+            for relationship in page.items {
+                if seen.insert(relationship.id.clone()) {
+                    relationships.push(relationship);
+                }
+            }
+        }
+        Ok(relationships)
+    }
+
+    /// Every non-archived event involving at least one of `people`,
+    /// deduplicated. Same batching rationale as [`relationships_for_people`].
+    async fn events_for_people(&self, people: &[PersonId]) -> Result<Vec<Event>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut events = Vec::new();
+        for person in people {
+            let page = self
+                .events_for_person(person, PageRequest::first(PageRequest::MAX_LIMIT))
+                .await?;
+            for event in page.items {
+                if seen.insert(event.id.clone()) {
+                    events.push(event);
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    /// People for the given ids, in no guaranteed order; missing ids are
+    /// simply absent. The default loops over `get_person`.
+    async fn people_by_ids(&self, ids: &[PersonId]) -> Result<Vec<Person>> {
+        let mut people = Vec::new();
+        for id in ids {
+            if let Some(person) = self.get_person(id).await? {
+                people.push(person);
+            }
+        }
+        Ok(people)
+    }
 
     async fn get_source(&self, id: &SourceId) -> Result<Option<Source>>;
     async fn list_sources(&self, page: PageRequest) -> Result<Page<Source>>;

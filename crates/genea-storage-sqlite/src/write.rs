@@ -1,9 +1,10 @@
+use crate::SEARCH_INDEX_VERSION;
 use chrono::{DateTime, Utc};
 use genea_domain::{
     Assertion, Event, Media, MediaTarget, Person, Relationship, Source, SubjectRef,
 };
 use genea_storage_api::{Result, StorageError, WriteOp};
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::convert::{db_error, normalize, time_text};
 
@@ -855,4 +856,166 @@ fn media_search_text(media: &Media) -> String {
         values.push(caption.clone());
     }
     values.join(" ")
+}
+
+/// Recomputes every derived column from the stored payloads, in one
+/// transaction and without touching revisions, timestamps or the audit log.
+/// Returns the number of rows rebuilt per table.
+pub fn reindex_all(connection: &mut Connection) -> Result<genea_storage_api::ReindexReport> {
+    use genea_storage_api::ReindexReport;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let mut report = ReindexReport::default();
+
+    let rows: Vec<(String, String)> = {
+        let mut statement = transaction
+            .prepare("SELECT id, payload FROM people")
+            .map_err(db_error)?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?
+    };
+    for (id, payload) in rows {
+        let person: Person = crate::convert::parse_json(&payload)?;
+        transaction
+            .execute(
+                "UPDATE people SET primary_name = ?2, search_text = ?3, sex = ?4 WHERE id = ?1",
+                params![
+                    id,
+                    person.display_name(),
+                    normalize(&person_search_text(&person)),
+                    person.sex.as_ref().map(genea_domain::Sex::code),
+                ],
+            )
+            .map_err(db_error)?;
+        transaction
+            .execute("DELETE FROM person_names WHERE person_id = ?1", params![id])
+            .map_err(db_error)?;
+        write_names(&transaction, &person)?;
+        report.people += 1;
+    }
+
+    reindex_table::<Event>(
+        &transaction,
+        "events",
+        "UPDATE events SET kind = ?2, date_sort = ?3, place_text = ?4, search_text = ?5 WHERE id = ?1",
+        |event| {
+            vec![
+                Box::new(event.kind.code()) as Box<dyn rusqlite::types::ToSql>,
+                Box::new(
+                    event
+                        .date
+                        .as_ref()
+                        .map(genea_domain::GenealogicalDate::sort_key),
+                ),
+                Box::new(event.place.as_ref().map(genea_domain::Place::display)),
+                Box::new(normalize(&event_search_text(event))),
+            ]
+        },
+        &mut report.events,
+    )?;
+    reindex_table::<Relationship>(
+        &transaction,
+        "relationships",
+        "UPDATE relationships SET kind = ?2, search_text = ?3 WHERE id = ?1",
+        |relationship| {
+            vec![
+                Box::new(relationship.kind.code()) as Box<dyn rusqlite::types::ToSql>,
+                Box::new(normalize(&relationship_search_text(relationship))),
+            ]
+        },
+        &mut report.relationships,
+    )?;
+    reindex_table::<Source>(
+        &transaction,
+        "sources",
+        "UPDATE sources SET kind = ?2, title = ?3, search_text = ?4 WHERE id = ?1",
+        |source| {
+            vec![
+                Box::new(source.kind.code()) as Box<dyn rusqlite::types::ToSql>,
+                Box::new(source.title.clone()),
+                Box::new(normalize(&source_search_text(source))),
+            ]
+        },
+        &mut report.sources,
+    )?;
+    reindex_table::<Assertion>(
+        &transaction,
+        "assertions",
+        "UPDATE assertions SET subject_kind = ?2, subject_id = ?3, status = ?4, search_text = ?5 WHERE id = ?1",
+        |assertion| {
+            vec![
+                Box::new(assertion.subject.kind().to_owned()) as Box<dyn rusqlite::types::ToSql>,
+                Box::new(assertion.subject.id().to_owned()),
+                Box::new(assertion.status.as_str().to_owned()),
+                Box::new(normalize(&assertion_search_text(assertion))),
+            ]
+        },
+        &mut report.assertions,
+    )?;
+    reindex_table::<Media>(
+        &transaction,
+        "media",
+        "UPDATE media SET kind = ?2, mime_type = ?3, file_name = ?4, content_hash = ?5, byte_size = ?6, search_text = ?7 WHERE id = ?1",
+        |media| {
+            vec![
+                Box::new(media.kind.code()) as Box<dyn rusqlite::types::ToSql>,
+                Box::new(media.mime_type.clone()),
+                Box::new(media.file_name.clone()),
+                Box::new(media.content_hash.clone()),
+                Box::new(i64::try_from(media.byte_size).unwrap_or(i64::MAX)),
+                Box::new(normalize(&media_search_text(media))),
+            ]
+        },
+        &mut report.media,
+    )?;
+
+    transaction
+        .execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('search_index_version', ?1)",
+            params![SEARCH_INDEX_VERSION.to_string()],
+        )
+        .map_err(db_error)?;
+    transaction.commit().map_err(db_error)?;
+    Ok(report)
+}
+
+/// Reads every `(id, payload)` pair of a table and rewrites its derived
+/// columns with `columns`, inside the caller's transaction.
+fn reindex_table<T: serde::de::DeserializeOwned>(
+    transaction: &Transaction<'_>,
+    table: &str,
+    update_sql: &str,
+    columns: impl Fn(&T) -> Vec<Box<dyn rusqlite::types::ToSql>>,
+    counter: &mut u64,
+) -> Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut statement = transaction
+            .prepare(&format!("SELECT id, payload FROM {table}"))
+            .map_err(db_error)?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?
+    };
+    for (id, payload) in rows {
+        let entity: T = crate::convert::parse_json(&payload)?;
+        let mut parameters: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(id)];
+        parameters.extend(columns(&entity));
+        let references: Vec<&dyn rusqlite::types::ToSql> =
+            parameters.iter().map(AsRef::as_ref).collect();
+        transaction
+            .execute(update_sql, references.as_slice())
+            .map_err(db_error)?;
+        *counter += 1;
+    }
+    Ok(())
 }

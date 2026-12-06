@@ -21,6 +21,12 @@ pub enum UiEvent {
         kind: EntityKind,
         id: String,
     },
+    /// Many entities of a kind changed at once (imports). Distinct from
+    /// `DataChanged` so no consumer tries to reload a synthetic id like
+    /// `gedcom-import` as if it were an entity.
+    BulkChanged {
+        kind: EntityKind,
+    },
     Status {
         message: String,
     },

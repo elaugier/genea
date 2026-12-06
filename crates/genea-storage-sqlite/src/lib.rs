@@ -20,7 +20,14 @@ mod write;
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_archive.sql")),
+    (3, include_str!("../migrations/0003_meta.sql")),
 ];
+
+/// Version of the derived-column logic (`search_text`, `date_sort`, …).
+/// Bump it whenever the normalisation or extraction rules change: stores
+/// carrying an older version keep rows written with the old rules until
+/// `reindex` rebuilds them.
+pub const SEARCH_INDEX_VERSION: u32 = 1;
 
 /// SQLite-backed store implementing the structured repository, conversation,
 /// proposal and search contracts.
@@ -92,6 +99,49 @@ impl SqliteStore {
         })
         .await
         .map_err(|error| StorageError::backend(format!("storage task failed: {error}")))?
+    }
+
+    /// Rows written before a normalisation fix stay silently unsearchable:
+    /// warn once per migrate when the stored index version is missing on a
+    /// non-empty base or differs from the current rules.
+    async fn warn_on_stale_search_index(&self) -> Result<()> {
+        self.call(|connection| {
+            let stored: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'search_index_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            let empty: bool = connection
+                .query_row("SELECT NOT EXISTS(SELECT 1 FROM people)", [], |row| {
+                    row.get(0)
+                })
+                .map_err(convert::db_error)?;
+            let current = SEARCH_INDEX_VERSION.to_string();
+            match stored.as_deref() {
+                Some(value) if value == current => {}
+                None if empty => {
+                    // A fresh base has nothing to rebuild: it is current by
+                    // construction, so record the version silently.
+                    connection
+                        .execute(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES ('search_index_version', ?1)",
+                            params![current],
+                        )
+                        .map_err(convert::db_error)?;
+                }
+                stored => {
+                    warn!(
+                        stored_version = stored,
+                        current_version = SEARCH_INDEX_VERSION,
+                        "search index built with older rules; run `genea reindex`"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 
     fn apply_migrations(connection: &mut Connection) -> Result<u32> {
@@ -174,7 +224,13 @@ fn configure(connection: &Connection, wal: bool) -> Result<()> {
 #[async_trait::async_trait]
 impl GenealogyRepository for SqliteStore {
     async fn migrate(&self) -> Result<u32> {
-        self.call(Self::apply_migrations).await
+        let version = self.call(Self::apply_migrations).await?;
+        self.warn_on_stale_search_index().await?;
+        Ok(version)
+    }
+
+    async fn reindex(&self) -> Result<genea_storage_api::ReindexReport> {
+        self.call(write::reindex_all).await
     }
 
     async fn schema_version(&self) -> Result<u32> {
@@ -536,6 +592,118 @@ impl GenealogyRepository for SqliteStore {
                 )?);
             }
             Ok(Page::new(items, total, page))
+        })
+        .await
+    }
+
+    async fn relationships_for_people(
+        &self,
+        people: &[genea_domain::PersonId],
+    ) -> Result<Vec<genea_domain::Relationship>> {
+        let ids: Vec<String> = people.iter().map(ToString::to_string).collect();
+        self.call(move |connection| {
+            let mut relationships = Vec::new();
+            // SQLite accepts at most 999 variables by default; chunking also
+            // keeps each statement small enough to stay readable in traces.
+            for chunk in ids.chunks(500) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT DISTINCT r.payload FROM relationships r
+                     JOIN relationship_participants rp ON rp.relationship_id = r.id
+                     WHERE rp.person_id IN ({placeholders}) AND r.archived_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM relationship_participants rpa
+                         JOIN people pa ON pa.id = rpa.person_id
+                         WHERE rpa.relationship_id = r.id AND pa.archived_at IS NOT NULL
+                     )
+                     ORDER BY r.created_at, r.id"
+                );
+                let mut statement = connection.prepare(&sql).map_err(convert::db_error)?;
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(convert::db_error)?;
+                for row in rows {
+                    relationships.push(convert::parse_json::<genea_domain::Relationship>(
+                        &row.map_err(convert::db_error)?,
+                    )?);
+                }
+            }
+            Ok(relationships)
+        })
+        .await
+    }
+
+    async fn events_for_people(
+        &self,
+        people: &[genea_domain::PersonId],
+    ) -> Result<Vec<genea_domain::Event>> {
+        let ids: Vec<String> = people.iter().map(ToString::to_string).collect();
+        self.call(move |connection| {
+            let mut events = Vec::new();
+            for chunk in ids.chunks(500) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT DISTINCT e.payload FROM events e
+                     JOIN event_participants ep ON ep.event_id = e.id
+                     WHERE ep.person_id IN ({placeholders}) AND e.archived_at IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM event_participants epa
+                         JOIN people pa ON pa.id = epa.person_id
+                         WHERE epa.event_id = e.id AND pa.archived_at IS NOT NULL
+                     )
+                     ORDER BY COALESCE(e.date_sort, '9999-99-99'), e.id"
+                );
+                let mut statement = connection.prepare(&sql).map_err(convert::db_error)?;
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(convert::db_error)?;
+                for row in rows {
+                    events.push(convert::parse_json::<genea_domain::Event>(
+                        &row.map_err(convert::db_error)?,
+                    )?);
+                }
+            }
+            Ok(events)
+        })
+        .await
+    }
+
+    async fn people_by_ids(
+        &self,
+        ids: &[genea_domain::PersonId],
+    ) -> Result<Vec<genea_domain::Person>> {
+        let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        self.call(move |connection| {
+            let mut people = Vec::new();
+            for chunk in ids.chunks(500) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!("SELECT payload FROM people WHERE id IN ({placeholders})");
+                let mut statement = connection.prepare(&sql).map_err(convert::db_error)?;
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(convert::db_error)?;
+                for row in rows {
+                    people.push(convert::parse_json::<genea_domain::Person>(
+                        &row.map_err(convert::db_error)?,
+                    )?);
+                }
+            }
+            Ok(people)
         })
         .await
     }

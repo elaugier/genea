@@ -672,12 +672,7 @@ impl Tui {
     }
 
     async fn open_sources(&mut self) {
-        match self
-            .application
-            .repository()
-            .list_sources(PageRequest::default())
-            .await
-        {
+        match self.application.list_sources(PageRequest::default()).await {
             Ok(page) => self.set_view(View::Sources(page.items)),
             Err(error) => self.push_error(error.to_string()),
         }
@@ -1006,7 +1001,9 @@ impl Tui {
                 self.open_requested_view(&view, target.as_deref()).await;
             }
             UiEvent::Status { message } => self.push_system(message),
-            UiEvent::DataChanged { .. } => self.refresh_status().await,
+            UiEvent::DataChanged { .. } | UiEvent::BulkChanged { .. } => {
+                self.refresh_status().await;
+            }
             UiEvent::ViewRequested { .. } | UiEvent::SelectionChanged { .. } => {}
         }
     }

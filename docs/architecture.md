@@ -206,12 +206,30 @@ appliquée ne doit jamais être éditée : on ajoute un fichier et on incrément
 version. La table `schema_migrations` et `PRAGMA user_version` enregistrent
 l'état. `genea doctor` et `StoreStats` exposent la version courante.
 
+Les colonnes dérivées (`search_text`, `date_sort`, `primary_name`, …) sont des
+copies recalculables des contenus JSON, écrites une fois à l'insertion ou à la
+mise à jour. La table `meta` porte `search_index_version`, incrémentée quand les
+règles de normalisation changent : une base peuplée avec des règles plus
+anciennes est signalée au démarrage, et `genea reindex` reconstruit toutes ces
+colonnes en une transaction, sans toucher aux révisions ni à l'audit.
+
 ## Médias
 
 `LocalMediaStore` calcule le SHA-256 des octets, valide la clé sous forme de
 hash minuscule, écrit dans un fichier temporaire puis renomme atomiquement.
 L'objet final vit sous `<racine>/<deux premiers caractères>/<sha256>`. Aucun
 chemin fourni par l'utilisateur n'atteint le système de fichiers.
+
+### Sauvegarde composite
+
+`genea backup <répertoire>` crée un répertoire neuf contenant `genea.db`
+(copie cohérente obtenue par `VACUUM INTO`, valide même pendant une écriture),
+les octets de tous les médias sous `media/` dans le même agencement que le
+magasin, et un `manifest.json`. Sauvegarder la seule base laisserait chaque
+`Media` pointer vers des octets introuvables après restauration.
+`genea restore` accepte ce répertoire — les objets médias absents sont
+recopiés, sans écraser ceux présents puisque les clés sont adressées par
+contenu — ainsi qu'un ancien fichier `.db` seul.
 
 Les métadonnées (`Media`) vivent dans SQLite et référencent l'objet par
 `storage_key` et `content_hash`. Les liens média → personne, événement, source
@@ -287,6 +305,24 @@ Le processus hôte :
 7. vérifie les permissions déclarées avant de transmettre des données.
 
 Détails : [`extension-protocol.md`](extension-protocol.md).
+
+## Dette d'architecture connue
+
+Deux refontes structurelles identifiées par la revue de code sont
+volontairement différées ; aucune n'a d'effet visible pour l'utilisateur :
+
+- **Enveloppe d'entité factorisée** : `metadata`, `archived_at`,
+  `archive_reason`, `created_at`, `updated_at`, `revision` et le corps de
+  `touch()` sont dupliqués dans les six types d'entités. Une composition
+  (`EntityEnvelope` + `#[serde(flatten)]` pour préserver la forme sérialisée)
+  est la cible ; elle touche une quarantaine de sites de construction et
+  exige une validation de compatibilité ascendante des payloads stockés.
+- **Taxonomie d'entités unifiée** : `EntityKind`, `SubjectRef`, `MediaTarget`
+  et les codes textuels décrivent la même taxonomie sans source commune, avec
+  des couvertures différentes (`MediaTarget` accepte `Source`, `SubjectRef`
+  non). La cible est un `EntityRef { kind, id }` unique dont les deux
+  dérivent — y compris pour permettre une assertion « à propos d'une
+  source », que le modèle actuel ne peut pas exprimer.
 
 ## Décisions consignées
 
