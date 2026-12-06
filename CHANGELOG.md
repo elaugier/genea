@@ -14,6 +14,15 @@ versions sémantiques une fois publié.
 - Chiffrement applicatif différé ; recommandation documentée de BitLocker/FileVault/LUKS.
 - Documentation utilisateur destinée à être versionnée puis publiée via GitHub Pages.
 
+### Corrigé (revue de code, décisions de conception)
+
+- Domaine : les messages de validation sont en français, comme le reste des erreurs visibles (ils alimentent directement la TUI et le web) ; `revision` passe en `u64` — la saturation à `u32::MAX` ne peut plus faire taire la détection de conflit.
+- Filiation : une relation qui fermerait un cycle (une personne devenue son propre ancêtre) est refusée à la création, à la modification et à l'import GEDCOM/JSON ; l'invariant est porté par l'application, la validation du domaine restant intra-enregistrement.
+- Audit : l'acteur d'une mutation issue d'une proposition nomme l'approbateur (`<approbateur>-approved:<proposant>:<id>`) au lieu d'un `user` anonyme ; la valeur est retrouvée depuis l'entrée d'audit `proposal.accept`.
+- Extensions : l'approbation est persistée (SHA-256 du manifeste et de l'exécutable dans `extension-approvals.json`) ; un binaire ou un manifeste modifié est refusé jusqu'à réapprobation, `genea ext revoke --id` retire une approbation, et `--entrypoint` est refusé hors builds de développement.
+- IA : les invariants de rôle des messages sont validés avant l'envoi au fournisseur (plus de 400 opaque) ; l'instruction de clôture après épuisement des outils part en message `user`, un `system` en fin de conversation n'étant pas accepté par tous les serveurs.
+- Normalisation : les valeurs trimmées attendues par `validate()` sont réellement persistées (`normalized()` appliqué aux portes d'écriture et à l'import JSON).
+
 ### Corrigé (revue de code, lots 0 et 1)
 
 - Propositions : la décision est un compare-and-set (`pending → applying → accepted/failed`) pris **avant** la mutation ; deux approbations concurrentes n'appliquent plus deux fois la même mutation, une erreur transitoire remet la proposition en attente et l'erreur d'origine n'est plus masquée.

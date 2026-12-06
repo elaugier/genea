@@ -82,33 +82,33 @@ impl CalendarDate {
     pub fn validate(&self) -> Result<(), DomainError> {
         if !(1..=9999).contains(&self.year) {
             return Err(DomainError::invalid_date(format!(
-                "year {} is outside 1..=9999",
+                "l'année {} est hors de 1..=9999",
                 self.year
             )));
         }
         if self.day.is_some() && self.month.is_none() {
             return Err(DomainError::invalid_date(
-                "a day cannot be provided without a month",
+                "un jour ne peut pas être donné sans mois",
             ));
         }
         if let Some(month) = self.month {
             if !(1..=12).contains(&month) {
                 return Err(DomainError::invalid_date(format!(
-                    "month {month} is outside 1..=12"
+                    "le mois {month} est hors de 1..=12"
                 )));
             }
             if let Some(day) = self.day {
                 let max = days_in_month(self.year, month);
                 if day == 0 || day > max {
                     return Err(DomainError::invalid_date(format!(
-                        "day {day} is invalid for {}-{month:02}",
+                        "le jour {day} est invalide pour {}-{month:02}",
                         self.year
                     )));
                 }
                 // Cross-check with chrono (also covers calendar rules).
                 if NaiveDate::from_ymd_opt(self.year, u32::from(month), u32::from(day)).is_none() {
                     return Err(DomainError::invalid_date(format!(
-                        "{}-{month:02}-{day:02} is not a calendar date",
+                        "{}-{month:02}-{day:02} n'est pas une date du calendrier",
                         self.year
                     )));
                 }
@@ -205,16 +205,16 @@ impl GenealogicalDate {
                 to.validate()?;
                 if self.from > to {
                     return Err(DomainError::invalid_date(
-                        "the start of an interval must not be after its end",
+                        "le début d'un intervalle ne doit pas être après sa fin",
                     ));
                 }
                 Ok(())
             }
             (DateQualifier::Between, None) => Err(DomainError::invalid_date(
-                "an interval needs an upper bound",
+                "un intervalle nécessite une borne supérieure",
             )),
             (_, Some(_)) => Err(DomainError::invalid_date(
-                "only an interval may have an upper bound",
+                "seul un intervalle peut avoir une borne supérieure",
             )),
             (_, None) => Ok(()),
         }
@@ -245,7 +245,7 @@ impl GenealogicalDate {
         to.validate()?;
         if from > to {
             return Err(DomainError::invalid_date(
-                "the start of an interval must not be after its end",
+                "le début d'un intervalle ne doit pas être après sa fin",
             ));
         }
         Ok(Self {
@@ -279,7 +279,7 @@ impl GenealogicalDate {
     pub fn parse(input: &str) -> Result<Self, DomainError> {
         let original = input.trim();
         if original.is_empty() {
-            return Err(DomainError::invalid_date("date is empty"));
+            return Err(DomainError::invalid_date("la date est vide"));
         }
         let lowered = original.to_lowercase();
 
@@ -293,7 +293,9 @@ impl GenealogicalDate {
             (DateQualifier::After, rest)
         } else if let Some(rest) = strip_prefix_any(&lowered, &["entre ", "between "]) {
             let (start, end) = split_range(rest).ok_or_else(|| {
-                DomainError::invalid_date("an interval needs two dates, e.g. 'entre 1900 et 1910'")
+                DomainError::invalid_date(
+                    "un intervalle nécessite deux dates, par exemple 'entre 1900 et 1910'",
+                )
             })?;
             let from = parse_calendar_date(without_uncertainty(start))?;
             let to = parse_calendar_date(without_uncertainty(end))?;
@@ -308,7 +310,9 @@ impl GenealogicalDate {
 
         let body = body.trim();
         if body.is_empty() {
-            return Err(DomainError::invalid_date("date is missing after qualifier"));
+            return Err(DomainError::invalid_date(
+                "la date manque après le qualificatif",
+            ));
         }
         let approximate = body.ends_with('?');
         let body = body.trim_end_matches('?').trim();
@@ -354,7 +358,7 @@ fn split_range(input: &str) -> Option<(&str, &str)> {
 fn parse_calendar_date(input: &str) -> Result<CalendarDate, DomainError> {
     let input = input.trim();
     if input.is_empty() {
-        return Err(DomainError::invalid_date("empty date component"));
+        return Err(DomainError::invalid_date("composant de date vide"));
     }
 
     if input.contains('/') {
@@ -362,12 +366,12 @@ fn parse_calendar_date(input: &str) -> Result<CalendarDate, DomainError> {
             .split('/')
             .map(|part| part.trim().parse::<i32>())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| DomainError::invalid_date(format!("invalid date '{input}'")))?;
+            .map_err(|_| DomainError::invalid_date(format!("date invalide '{input}'")))?;
         // `12/05/90` is ambiguous (1890? 1990?) and must not silently become
         // the year 90: a slash date needs an unabbreviated year.
         if parts.last().is_some_and(|year| *year < 100) {
             return Err(DomainError::invalid_date(format!(
-                "ambiguous year in '{input}': write the full year"
+                "année ambiguë dans '{input}' : écrire l'année complète"
             )));
         }
         return match parts.as_slice() {
@@ -377,7 +381,7 @@ fn parse_calendar_date(input: &str) -> Result<CalendarDate, DomainError> {
                 CalendarDate::new(*year, Some(to_month(*month)?), Some(to_day(*day)?))
             }
             _ => Err(DomainError::invalid_date(format!(
-                "unsupported slash date '{input}'"
+                "date à barres non prise en charge '{input}'"
             ))),
         };
     }
@@ -388,21 +392,21 @@ fn parse_calendar_date(input: &str) -> Result<CalendarDate, DomainError> {
         [year, month] => CalendarDate::new(
             parse_year(year)?,
             Some(to_month(month.parse().map_err(|_| {
-                DomainError::invalid_date(format!("invalid month in '{input}'"))
+                DomainError::invalid_date(format!("mois invalide dans '{input}'"))
             })?)?),
             None,
         ),
         [year, month, day] => CalendarDate::new(
             parse_year(year)?,
             Some(to_month(month.parse().map_err(|_| {
-                DomainError::invalid_date(format!("invalid month in '{input}'"))
+                DomainError::invalid_date(format!("mois invalide dans '{input}'"))
             })?)?),
             Some(to_day(day.parse().map_err(|_| {
-                DomainError::invalid_date(format!("invalid day in '{input}'"))
+                DomainError::invalid_date(format!("jour invalide dans '{input}'"))
             })?)?),
         ),
         _ => Err(DomainError::invalid_date(format!(
-            "unsupported date format '{input}'"
+            "format de date non pris en charge '{input}'"
         ))),
     }
 }
@@ -410,21 +414,21 @@ fn parse_calendar_date(input: &str) -> Result<CalendarDate, DomainError> {
 fn parse_year(input: &str) -> Result<i32, DomainError> {
     input
         .parse::<i32>()
-        .map_err(|_| DomainError::invalid_date(format!("invalid year '{input}'")))
+        .map_err(|_| DomainError::invalid_date(format!("année invalide '{input}'")))
 }
 
 fn to_month(value: i32) -> Result<u8, DomainError> {
     u8::try_from(value)
         .ok()
         .filter(|month| (1..=12).contains(month))
-        .ok_or_else(|| DomainError::invalid_date(format!("invalid month {value}")))
+        .ok_or_else(|| DomainError::invalid_date(format!("mois invalide {value}")))
 }
 
 fn to_day(value: i32) -> Result<u8, DomainError> {
     u8::try_from(value)
         .ok()
         .filter(|day| (1..=31).contains(day))
-        .ok_or_else(|| DomainError::invalid_date(format!("invalid day {value}")))
+        .ok_or_else(|| DomainError::invalid_date(format!("jour invalide {value}")))
 }
 
 impl fmt::Display for GenealogicalDate {

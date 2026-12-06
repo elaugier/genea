@@ -106,7 +106,7 @@ fn insert_person(transaction: &Transaction<'_>, person: &Person) -> Result<()> {
                 payload(person)?,
                 time_text(person.created_at),
                 time_text(person.updated_at),
-                person.revision,
+                sql_revision(person.revision)?,
                 optional_time_text(person.archived_at.as_ref()),
                 person.archive_reason.as_deref(),
             ],
@@ -118,7 +118,7 @@ fn insert_person(transaction: &Transaction<'_>, person: &Person) -> Result<()> {
 fn update_person(
     transaction: &Transaction<'_>,
     person: &Person,
-    expected_revision: u32,
+    expected_revision: u64,
 ) -> Result<()> {
     person
         .validate()
@@ -136,10 +136,10 @@ fn update_person(
                 person.sex.as_ref().map(genea_domain::Sex::code),
                 payload(person)?,
                 time_text(person.updated_at),
-                person.revision,
+                sql_revision(person.revision)?,
                 optional_time_text(person.archived_at.as_ref()),
                 person.archive_reason.as_deref(),
-                expected_revision,
+                sql_revision(expected_revision)?,
             ],
         )
         .map_err(db_error)?;
@@ -196,7 +196,7 @@ fn insert_event(transaction: &Transaction<'_>, event: &Event) -> Result<()> {
                 payload(event)?,
                 time_text(event.created_at),
                 time_text(event.updated_at),
-                event.revision,
+                sql_revision(event.revision)?,
                 optional_time_text(event.archived_at.as_ref()),
                 event.archive_reason.as_deref(),
             ],
@@ -208,7 +208,7 @@ fn insert_event(transaction: &Transaction<'_>, event: &Event) -> Result<()> {
 fn update_event(
     transaction: &Transaction<'_>,
     event: &Event,
-    expected_revision: u32,
+    expected_revision: u64,
 ) -> Result<()> {
     event
         .validate()
@@ -231,10 +231,10 @@ fn update_event(
                 normalize(&event_search_text(event)),
                 payload(event)?,
                 time_text(event.updated_at),
-                event.revision,
+                sql_revision(event.revision)?,
                 optional_time_text(event.archived_at.as_ref()),
                 event.archive_reason.as_deref(),
-                expected_revision,
+                sql_revision(expected_revision)?,
             ],
         )
         .map_err(db_error)?;
@@ -283,7 +283,7 @@ fn insert_relationship(transaction: &Transaction<'_>, relationship: &Relationshi
                 payload(relationship)?,
                 time_text(relationship.created_at),
                 time_text(relationship.updated_at),
-                relationship.revision,
+                sql_revision(relationship.revision)?,
                 optional_time_text(relationship.archived_at.as_ref()),
                 relationship.archive_reason.as_deref(),
             ],
@@ -295,7 +295,7 @@ fn insert_relationship(transaction: &Transaction<'_>, relationship: &Relationshi
 fn update_relationship(
     transaction: &Transaction<'_>,
     relationship: &Relationship,
-    expected_revision: u32,
+    expected_revision: u64,
 ) -> Result<()> {
     relationship
         .validate()
@@ -313,10 +313,10 @@ fn update_relationship(
                 normalize(&relationship_search_text(relationship)),
                 payload(relationship)?,
                 time_text(relationship.updated_at),
-                relationship.revision,
+                sql_revision(relationship.revision)?,
                 optional_time_text(relationship.archived_at.as_ref()),
                 relationship.archive_reason.as_deref(),
-                expected_revision,
+                sql_revision(expected_revision)?,
             ],
         )
         .map_err(db_error)?;
@@ -374,7 +374,7 @@ fn insert_source(transaction: &Transaction<'_>, source: &Source) -> Result<()> {
                 payload(source)?,
                 time_text(source.created_at),
                 time_text(source.updated_at),
-                source.revision,
+                sql_revision(source.revision)?,
                 optional_time_text(source.archived_at.as_ref()),
                 source.archive_reason.as_deref(),
             ],
@@ -386,7 +386,7 @@ fn insert_source(transaction: &Transaction<'_>, source: &Source) -> Result<()> {
 fn update_source(
     transaction: &Transaction<'_>,
     source: &Source,
-    expected_revision: u32,
+    expected_revision: u64,
 ) -> Result<()> {
     source
         .validate()
@@ -404,10 +404,10 @@ fn update_source(
                 normalize(&source_search_text(source)),
                 payload(source)?,
                 time_text(source.updated_at),
-                source.revision,
+                sql_revision(source.revision)?,
                 optional_time_text(source.archived_at.as_ref()),
                 source.archive_reason.as_deref(),
-                expected_revision,
+                sql_revision(expected_revision)?,
             ],
         )
         .map_err(db_error)?;
@@ -437,7 +437,7 @@ fn insert_assertion(transaction: &Transaction<'_>, assertion: &Assertion) -> Res
                 payload(assertion)?,
                 time_text(assertion.created_at),
                 time_text(assertion.updated_at),
-                assertion.revision,
+                sql_revision(assertion.revision)?,
                 optional_time_text(assertion.archived_at.as_ref()),
                 assertion.archive_reason.as_deref(),
             ],
@@ -449,7 +449,7 @@ fn insert_assertion(transaction: &Transaction<'_>, assertion: &Assertion) -> Res
 fn update_assertion(
     transaction: &Transaction<'_>,
     assertion: &Assertion,
-    expected_revision: u32,
+    expected_revision: u64,
 ) -> Result<()> {
     assertion
         .validate()
@@ -470,10 +470,10 @@ fn update_assertion(
                 normalize(&assertion_search_text(assertion)),
                 payload(assertion)?,
                 time_text(assertion.updated_at),
-                assertion.revision,
+                sql_revision(assertion.revision)?,
                 optional_time_text(assertion.archived_at.as_ref()),
                 assertion.archive_reason.as_deref(),
-                expected_revision,
+                sql_revision(expected_revision)?,
             ],
         )
         .map_err(db_error)?;
@@ -527,7 +527,7 @@ fn insert_media(transaction: &Transaction<'_>, media: &Media) -> Result<()> {
                 payload(media)?,
                 time_text(media.created_at),
                 time_text(media.updated_at),
-                media.revision,
+                sql_revision(media.revision)?,
                 optional_time_text(media.archived_at.as_ref()),
                 media.archive_reason.as_deref(),
             ],
@@ -539,7 +539,7 @@ fn insert_media(transaction: &Transaction<'_>, media: &Media) -> Result<()> {
 fn update_media(
     transaction: &Transaction<'_>,
     media: &Media,
-    expected_revision: u32,
+    expected_revision: u64,
 ) -> Result<()> {
     media
         .validate()
@@ -557,10 +557,10 @@ fn update_media(
                 normalize(&media_search_text(media)),
                 payload(media)?,
                 time_text(media.updated_at),
-                media.revision,
+                sql_revision(media.revision)?,
                 optional_time_text(media.archived_at.as_ref()),
                 media.archive_reason.as_deref(),
-                expected_revision,
+                sql_revision(expected_revision)?,
             ],
         )
         .map_err(db_error)?;
@@ -606,13 +606,13 @@ fn ensure_no_media_target(transaction: &Transaction<'_>, kind: &str, id: &str) -
     Ok(())
 }
 
-fn delete_person(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+fn delete_person(transaction: &Transaction<'_>, id: &str, expected_revision: u64) -> Result<()> {
     ensure_no_assertion_subject(transaction, "person", id)?;
     ensure_no_media_target(transaction, "person", id)?;
     delete_entity(transaction, "people", id, "person", expected_revision)
 }
 
-fn delete_event(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+fn delete_event(transaction: &Transaction<'_>, id: &str, expected_revision: u64) -> Result<()> {
     ensure_no_assertion_subject(transaction, "event", id)?;
     ensure_no_media_target(transaction, "event", id)?;
     delete_entity(transaction, "events", id, "event", expected_revision)
@@ -621,7 +621,7 @@ fn delete_event(transaction: &Transaction<'_>, id: &str, expected_revision: u32)
 fn delete_relationship(
     transaction: &Transaction<'_>,
     id: &str,
-    expected_revision: u32,
+    expected_revision: u64,
 ) -> Result<()> {
     ensure_no_assertion_subject(transaction, "relationship", id)?;
     delete_entity(
@@ -633,12 +633,12 @@ fn delete_relationship(
     )
 }
 
-fn delete_source(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+fn delete_source(transaction: &Transaction<'_>, id: &str, expected_revision: u64) -> Result<()> {
     ensure_no_media_target(transaction, "source", id)?;
     delete_entity(transaction, "sources", id, "source", expected_revision)
 }
 
-fn delete_assertion(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+fn delete_assertion(transaction: &Transaction<'_>, id: &str, expected_revision: u64) -> Result<()> {
     ensure_no_media_target(transaction, "assertion", id)?;
     delete_entity(
         transaction,
@@ -649,7 +649,7 @@ fn delete_assertion(transaction: &Transaction<'_>, id: &str, expected_revision: 
     )
 }
 
-fn delete_media(transaction: &Transaction<'_>, id: &str, expected_revision: u32) -> Result<()> {
+fn delete_media(transaction: &Transaction<'_>, id: &str, expected_revision: u64) -> Result<()> {
     ensure_no_assertion_subject(transaction, "media", id)?;
     delete_entity(transaction, "media", id, "media", expected_revision)
 }
@@ -659,7 +659,7 @@ fn delete_entity(
     table: &'static str,
     id: &str,
     kind: &'static str,
-    expected_revision: u32,
+    expected_revision: u64,
 ) -> Result<()> {
     // Physical deletion is a purge of the trash: a live row is never deleted,
     // whatever the caller. This is a storage guarantee, not a convention of
@@ -670,7 +670,7 @@ fn delete_entity(
                 "DELETE FROM {table}
                  WHERE id = ?1 AND revision = ?2 AND archived_at IS NOT NULL"
             ),
-            params![id, expected_revision],
+            params![id, sql_revision(expected_revision)?],
         )
         .map_err(db_error)?;
     if changed == 0 {
@@ -680,7 +680,7 @@ fn delete_entity(
                     "SELECT EXISTS(SELECT 1 FROM {table}
                                    WHERE id = ?1 AND revision = ?2 AND archived_at IS NULL)"
                 ),
-                params![id, expected_revision],
+                params![id, sql_revision(expected_revision)?],
                 |row| row.get(0),
             )
             .map_err(db_error)?;
@@ -706,7 +706,15 @@ fn stale_or_missing(
     )))
 }
 
-fn ensure_next_revision(new_revision: u32, expected_revision: u32, kind: &str) -> Result<()> {
+/// `SQLite` integers are signed: a revision beyond `i64::MAX` cannot be
+/// represented. It is unreachable in practice (one increment per write) but
+/// the conversion stays explicit instead of wrapping.
+fn sql_revision(revision: u64) -> Result<i64> {
+    i64::try_from(revision)
+        .map_err(|_| StorageError::invalid(format!("revision {revision} is out of range")))
+}
+
+fn ensure_next_revision(new_revision: u64, expected_revision: u64, kind: &str) -> Result<()> {
     if new_revision != expected_revision.saturating_add(1) {
         return Err(StorageError::invalid(format!(
             "{kind} revision {new_revision} does not follow expected revision {expected_revision}"

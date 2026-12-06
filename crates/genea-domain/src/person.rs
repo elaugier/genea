@@ -65,7 +65,7 @@ impl PersonName {
         kind: NameKind,
         is_primary: bool,
     ) -> Result<Self, DomainError> {
-        let value = validate_single_line("name", &value.into(), 500)?;
+        let value = validate_single_line("nom", &value.into(), 500)?;
         Ok(Self {
             value,
             kind,
@@ -154,7 +154,7 @@ pub struct Person {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// Monotonic revision used for optimistic concurrency checks.
-    pub revision: u32,
+    pub revision: u64,
 }
 
 impl Person {
@@ -184,30 +184,32 @@ impl Person {
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.names.is_empty() {
             return Err(DomainError::validation(
-                "a person must have at least one recorded name",
+                "une personne doit avoir au moins un nom enregistré",
             ));
         }
         if self.names.len() > 32 {
             return Err(DomainError::validation(
-                "a person may not have more than 32 names",
+                "une personne ne peut pas avoir plus de 32 noms",
             ));
         }
         let primaries = self.names.iter().filter(|name| name.is_primary).count();
         if primaries > 1 {
             return Err(DomainError::validation(
-                "a person may not have more than one primary name",
+                "une personne ne peut pas avoir plus d'un nom principal",
             ));
         }
         for name in &self.names {
             if name.value.trim().is_empty() {
-                return Err(DomainError::validation("name values must not be empty"));
+                return Err(DomainError::validation(
+                    "les noms ne doivent pas être vides",
+                ));
             }
             if name.value.len() > 500 {
-                return Err(DomainError::validation("a name exceeds 500 bytes"));
+                return Err(DomainError::validation("un nom dépasse 500 octets"));
             }
         }
         validate_optional_text("notes", self.notes.as_deref())?;
-        validate_optional_text("archive reason", self.archive_reason.as_deref())?;
+        validate_optional_text("motif d'archivage", self.archive_reason.as_deref())?;
         validate_metadata(&self.metadata)
     }
 
@@ -219,6 +221,20 @@ impl Person {
             .find(|name| name.is_primary)
             .or_else(|| self.names.first())
             .map_or("(sans nom)", |name| name.value.as_str())
+    }
+
+    /// Copy with the name values trimmed, the canonical form `validate`
+    /// expects. Fields are public, so a literal-built or deserialized person
+    /// can carry padding that `new` would have stripped; callers about to
+    /// persist a person pass it through this door first.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        let mut copy = self.clone();
+        for name in &mut copy.names {
+            let trimmed = name.value.trim().to_owned();
+            name.value = trimmed;
+        }
+        copy
     }
 
     #[must_use]
@@ -247,7 +263,7 @@ mod tests {
     fn a_person_needs_a_name_but_not_a_date_sex_or_parents() {
         let person = Person::new(
             PersonId::new("p1").expect("id"),
-            vec![PersonName::simple("Jeanne Inconnue").expect("name")],
+            vec![PersonName::simple("Jeanne Inconnue").expect("nom")],
             None,
             None,
             now(),
@@ -262,8 +278,8 @@ mod tests {
         let result = Person::new(
             PersonId::new("p1").expect("id"),
             vec![
-                PersonName::new("A", NameKind::Birth, true).expect("name"),
-                PersonName::new("B", NameKind::Married, true).expect("name"),
+                PersonName::new("A", NameKind::Birth, true).expect("nom"),
+                PersonName::new("B", NameKind::Married, true).expect("nom"),
             ],
             None,
             None,
@@ -277,9 +293,9 @@ mod tests {
         let person = Person::new(
             PersonId::new("p1").expect("id"),
             vec![
-                PersonName::new("Marie Dupont", NameKind::Birth, true).expect("name"),
-                PersonName::new("Mariette", NameKind::Nickname, false).expect("name"),
-                PersonName::new("Marie Durand", NameKind::Married, false).expect("name"),
+                PersonName::new("Marie Dupont", NameKind::Birth, true).expect("nom"),
+                PersonName::new("Mariette", NameKind::Nickname, false).expect("nom"),
+                PersonName::new("Marie Durand", NameKind::Married, false).expect("nom"),
             ],
             None,
             None,

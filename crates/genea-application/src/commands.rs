@@ -162,41 +162,41 @@ pub struct StagedMedia {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdatePerson {
     pub id: genea_domain::PersonId,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
     pub changes: NewPerson,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletePerson {
     pub id: genea_domain::PersonId,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateEvent {
     pub id: genea_domain::EventId,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
     pub changes: NewEvent,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateRelationship {
     pub id: genea_domain::RelationshipId,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
     pub changes: NewRelationship,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSource {
     pub id: genea_domain::SourceId,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
     pub changes: NewSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateAssertion {
     pub id: genea_domain::AssertionId,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
     pub changes: NewAssertion,
 }
 
@@ -212,7 +212,7 @@ pub struct MediaMetadataChange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateMedia {
     pub id: genea_domain::MediaId,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
     pub changes: MediaMetadataChange,
 }
 
@@ -222,7 +222,7 @@ pub struct UpdateMedia {
 pub struct ArchiveEntity {
     pub kind: EntityKind,
     pub id: String,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
     pub reason: Option<String>,
 }
 
@@ -230,7 +230,7 @@ pub struct ArchiveEntity {
 pub struct RestoreEntity {
     pub kind: EntityKind,
     pub id: String,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
 }
 
 /// Irreversible physical deletion of an already archived entity. Direct
@@ -241,7 +241,7 @@ pub struct RestoreEntity {
 pub struct PurgeEntity {
     pub kind: EntityKind,
     pub id: String,
-    pub expected_revision: u32,
+    pub expected_revision: u64,
     #[serde(default)]
     pub confirmation: String,
 }

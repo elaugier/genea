@@ -28,7 +28,8 @@ Séparer les outils de lecture et les outils d'écriture :
 - l'acceptation passe par `Application::accept_proposal`, qui applique la
   mutation via les services métier normaux ;
 - l'audit de l'acceptation porte l'acteur
-  `user-approved:<proposer>:<proposal_id>` ;
+  `<approbateur>-approved:<proposer>:<proposal_id>` — l'approbateur est
+  nommé, pas un `user` anonyme ;
 - le rejet ne modifie aucune entité et conserve la trace de la décision ;
 - l'interface web ne peut pas appliquer de mutation directe ; depuis l'ADR
   0007, elle peut créer et décider des propositions ; la TUI et la CLI le

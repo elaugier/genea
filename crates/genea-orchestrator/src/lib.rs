@@ -317,7 +317,9 @@ impl Orchestrator {
             conversation = %conversation.id,
             "tool round limit reached; requesting a final summary"
         );
-        messages.push(ChatMessage::system(
+        // A user message rather than a trailing system message: several
+        // OpenAI-compatible servers accept `system` only at the head.
+        messages.push(ChatMessage::user(
             "Limite d'appels d'outils atteinte. Réponds maintenant sans appeler d'outil.",
         ));
         let messages = fit_context(messages, &[], self.provider.capabilities());

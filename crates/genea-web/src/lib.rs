@@ -1013,14 +1013,14 @@ enum WebMutation {
 #[derive(Debug, Deserialize)]
 struct WebUpdateRelationship {
     id: RelationshipId,
-    expected_revision: u32,
+    expected_revision: u64,
     changes: WebRelationship,
 }
 
 #[derive(Debug, Deserialize)]
 struct WebUpdateEvent {
     id: EventId,
-    expected_revision: u32,
+    expected_revision: u64,
     changes: WebEvent,
 }
 

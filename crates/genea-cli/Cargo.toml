@@ -28,6 +28,8 @@ genea-storage-api = { path = "../genea-storage-api" }
 genea-storage-sqlite = { path = "../genea-storage-sqlite" }
 genea-tui = { path = "../genea-tui" }
 genea-web = { path = "../genea-web" }
+hex.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

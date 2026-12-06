@@ -123,7 +123,7 @@ pub struct Media {
     pub archive_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    pub revision: u32,
+    pub revision: u64,
 }
 
 impl Media {
@@ -159,27 +159,38 @@ impl Media {
         Ok(media)
     }
 
+    /// Copy with the file name and MIME type trimmed: the canonical form
+    /// `validate` expects.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.file_name = copy.file_name.trim().to_owned();
+        copy.mime_type = copy.mime_type.trim().to_owned();
+        copy
+    }
+
     pub fn validate(&self) -> Result<(), DomainError> {
         let mime = self.mime_type.trim();
         if mime.is_empty()
             || !mime.contains('/')
             || mime.chars().any(|ch| ch.is_control() || ch.is_whitespace())
         {
-            return Err(DomainError::validation("invalid media MIME type"));
+            return Err(DomainError::validation("type MIME de média invalide"));
         }
         if mime.len() > 255 {
-            return Err(DomainError::validation("media MIME type is too long"));
+            return Err(DomainError::validation("type MIME de média trop long"));
         }
-        let file_name = validate_single_line("media file name", &self.file_name, 500)?;
+        let file_name = validate_single_line("nom de fichier du média", &self.file_name, 500)?;
         if file_name.contains('/') || file_name.contains('\\') {
             return Err(DomainError::validation(
-                "media file name must not contain path separators",
+                "le nom de fichier du média ne doit pas contenir de séparateur de chemin",
             ));
         }
-        let storage_key = validate_required_text("media storage key", &self.storage_key, 500)?;
+        let storage_key =
+            validate_required_text("clé de stockage du média", &self.storage_key, 500)?;
         if storage_key.chars().any(char::is_control) {
             return Err(DomainError::validation(
-                "media storage key must not contain control characters",
+                "la clé de stockage du média ne doit pas contenir de caractère de contrôle",
             ));
         }
         // An opaque store key, never a path that could leave the store.
@@ -190,22 +201,22 @@ impl Media {
                 .any(|segment| segment == ".." || segment == ".")
         {
             return Err(DomainError::validation(
-                "media storage key must not be a relative or absolute path escape",
+                "la clé de stockage du média ne doit pas être un chemin relatif ou absolu",
             ));
         }
         let hash = self.content_hash.trim();
         if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(DomainError::validation(
-                "media content hash must be 64 hexadecimal characters",
+                "l'empreinte du média doit comporter 64 caractères hexadécimaux",
             ));
         }
         if !hash.bytes().all(|byte| !byte.is_ascii_uppercase()) {
             return Err(DomainError::validation(
-                "media content hash must be lowercase hexadecimal",
+                "l'empreinte du média doit être en hexadécimal minuscule",
             ));
         }
-        validate_optional_text("media caption", self.caption.as_deref())?;
-        validate_optional_text("archive reason", self.archive_reason.as_deref())?;
+        validate_optional_text("légende du média", self.caption.as_deref())?;
+        validate_optional_text("motif d'archivage", self.archive_reason.as_deref())?;
         validate_metadata(&self.metadata)
     }
 

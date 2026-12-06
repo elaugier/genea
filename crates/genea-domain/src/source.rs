@@ -48,7 +48,7 @@ impl SourceKind {
             "publication" => Self::Publication,
             "database" => Self::Database,
             other if other.starts_with("other:") => Self::Other(other["other:".len()..].to_owned()),
-            other => return Err(crate::error::unknown_value("source kind", other)),
+            other => return Err(crate::error::unknown_value("nature de la source", other)),
         })
     }
 
@@ -65,7 +65,7 @@ impl SourceKind {
             "témoignage" | "temoin" | "oral" | "oral_testimony" => Self::OralTestimony,
             "publication" | "livre" | "book" => Self::Publication,
             "base" | "database" => Self::Database,
-            other => Self::Other(validate_single_line("source kind", other, 100)?),
+            other => Self::Other(validate_single_line("nature de la source", other, 100)?),
         })
     }
 
@@ -109,7 +109,7 @@ pub struct Source {
     pub archive_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    pub revision: u32,
+    pub revision: u64,
 }
 
 impl Source {
@@ -122,7 +122,7 @@ impl Source {
         let source = Self {
             id,
             kind,
-            title: validate_single_line("source title", &title.into(), 1000)?,
+            title: validate_single_line("titre de la source", &title.into(), 1000)?,
             archive_reference: None,
             repository: None,
             description: None,
@@ -139,27 +139,37 @@ impl Source {
         Ok(source)
     }
 
+    /// Copy with the title trimmed: the canonical form `validate` expects.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.title = copy.title.trim().to_owned();
+        copy
+    }
+
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_single_line("source title", &self.title, 1000)?;
-        validate_optional_text("archive reference", self.archive_reference.as_deref())?;
-        validate_optional_text("repository", self.repository.as_deref())?;
-        validate_optional_text("source description", self.description.as_deref())?;
-        validate_optional_text("consultation notes", self.consultation_notes.as_deref())?;
+        validate_single_line("titre de la source", &self.title, 1000)?;
+        validate_optional_text("référence d'archive", self.archive_reference.as_deref())?;
+        validate_optional_text("dépôt", self.repository.as_deref())?;
+        validate_optional_text("description de la source", self.description.as_deref())?;
+        validate_optional_text("notes de consultation", self.consultation_notes.as_deref())?;
         if let Some(url) = &self.url {
             let url = url.trim();
             if url.len() > 4096 {
-                return Err(DomainError::validation("source URL is too long"));
+                return Err(DomainError::validation(
+                    "l'URL de la source est trop longue",
+                ));
             }
             if !url.starts_with("http://")
                 && !url.starts_with("https://")
                 && !url.starts_with("file://")
             {
                 return Err(DomainError::validation(
-                    "source URL must start with http://, https:// or file://",
+                    "l'URL de la source doit commencer par http://, https:// ou file://",
                 ));
             }
         }
-        validate_optional_text("archive reason", self.archive_reason.as_deref())?;
+        validate_optional_text("motif d'archivage", self.archive_reason.as_deref())?;
         validate_metadata(&self.metadata)
     }
 

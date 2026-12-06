@@ -73,7 +73,7 @@ pub struct JsonImportReport {
 /// Parses and validates everything that can be validated without storage.
 /// No write and no media-store mutation happens here.
 pub fn prepare(text: &str) -> AppResult<PreparedJsonImport> {
-    let file: JsonImportFile = serde_json::from_str(text).map_err(|error| {
+    let mut file: JsonImportFile = serde_json::from_str(text).map_err(|error| {
         ApplicationError::InvalidInput(format!(
             "fichier JSON invalide à la ligne {} colonne {} : {}",
             error.line(),
@@ -143,6 +143,22 @@ pub fn prepare(text: &str) -> AppResult<PreparedJsonImport> {
         file.media.iter().map(|entry| entry.media.id.as_str()),
         "médias",
     )?;
+
+    // Trim to the canonical form first: a padded value in the file would
+    // otherwise be validated and then persisted as-is, while constructors
+    // store the trimmed form.
+    for person in &mut file.people {
+        *person = person.normalized();
+    }
+    for source in &mut file.sources {
+        *source = source.normalized();
+    }
+    for assertion in &mut file.assertions {
+        *assertion = assertion.normalized();
+    }
+    for entry in &mut file.media {
+        entry.media = entry.media.normalized();
+    }
 
     for person in &file.people {
         person.validate()?;

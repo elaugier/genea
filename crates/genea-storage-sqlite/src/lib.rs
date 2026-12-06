@@ -879,7 +879,7 @@ impl GenealogyRepository for SqliteStore {
                     title,
                     archived_at: convert::parse_time(&archived_at)?,
                     archive_reason,
-                    revision: u32::try_from(revision).map_err(|_| {
+                    revision: u64::try_from(revision).map_err(|_| {
                         StorageError::invalid(format!("revision {revision} is out of range"))
                     })?,
                 });
