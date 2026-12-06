@@ -28,6 +28,13 @@ impl Project {
         command.arg("--config").arg(&self.config);
         command.args(arguments);
         command.current_dir(self.directory.path());
+        // Isolate the per-user data directory: the extension approval
+        // registry must never leak into the real user profile, nor depend on
+        // approvals recorded there.
+        let data = self.directory.path().join("data-dir");
+        command.env("LOCALAPPDATA", &data);
+        command.env("XDG_DATA_HOME", &data);
+        command.env("HOME", &data);
         command.output().expect("run genea")
     }
 
@@ -338,4 +345,96 @@ fn restore_requires_confirmation_and_support_bundle_is_redacted() {
     assert_eq!(value["stats"]["people"], 9);
     assert!(!text.contains("Aurélie Verdier"));
     assert!(!text.contains("Créée par le test"));
+}
+
+#[test]
+fn extension_approval_is_persisted_and_bound_to_the_exact_bytes() {
+    // A self-contained extension: the real lifespan binary copied next to a
+    // minimal manifest, so the test can tamper with the executable freely.
+    let project = Project::new();
+    project.run_ok(&["init", "--demo"]);
+    let directory = project.directory.path();
+    let binary_source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug/genea-extension-lifespan")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    let executable = directory
+        .join("copy-of-lifespan")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    std::fs::copy(&binary_source, &executable).expect("copy extension binary");
+    let manifest = directory.join("genea-extension.toml");
+    std::fs::write(
+        &manifest,
+        "[extension]\n\
+         id = \"lifespan\"\n\
+         name = \"copie\"\n\
+         version = \"0.1.0\"\n\
+         protocol_version = 1\n\
+         entrypoint = \"copy-of-lifespan\"\n\
+         permissions = [\"person:read\", \"event:read\"]\n",
+    )
+    .expect("write manifest");
+    let manifest = manifest.to_str().expect("manifest path");
+    let call = |project: &Project, extra: &[&str]| {
+        let mut arguments = vec![
+            "ext",
+            "call",
+            "--manifest",
+            manifest,
+            "--tool",
+            "lifespan.compute",
+            "--person",
+            "Aurélie Verdier",
+        ];
+        arguments.extend_from_slice(extra);
+        project.run(&arguments)
+    };
+
+    // 1. No approval yet: refused.
+    let refused = call(&project, &[]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--approve"));
+
+    // 2. --approve records the hashes and runs the tool.
+    let approved = call(&project, &["--approve"]);
+    assert!(
+        approved.status.success(),
+        "approved call failed: {}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    // Same layout as `config::data_directory` for the overridden HOME /
+    // LOCALAPPDATA / XDG_DATA_HOME of the test harness.
+    let registry = directory.join(if cfg!(windows) {
+        "data-dir/Genea/extension-approvals.json"
+    } else if cfg!(target_os = "macos") {
+        "data-dir/Library/Application Support/Genea/extension-approvals.json"
+    } else {
+        "data-dir/genea/extension-approvals.json"
+    });
+    let registry = std::fs::read_to_string(&registry).expect("approval registry written");
+    assert!(registry.contains("lifespan"));
+    assert!(registry.contains("manifest_sha256"));
+
+    // 3. Same bytes: no flag needed any more.
+    let trusted = call(&project, &[]);
+    assert!(
+        trusted.status.success(),
+        "persisted approval should suffice: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+
+    // 4. A single modified byte revokes the trust.
+    let mut bytes = std::fs::read(&executable).expect("read binary");
+    bytes.push(0);
+    std::fs::write(&executable, bytes).expect("tamper binary");
+    let changed = call(&project, &[]);
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("changé"));
+
+    // 5. Re-approving restores trust on the new bytes, and revoke drops it.
+    let reapproved = call(&project, &["--approve"]);
+    assert!(reapproved.status.success());
+    project.run_ok(&["ext", "revoke", "--id", "lifespan"]);
+    let revoked = call(&project, &[]);
+    assert!(!revoked.status.success());
+    assert!(String::from_utf8_lossy(&revoked.stderr).contains("--approve"));
 }

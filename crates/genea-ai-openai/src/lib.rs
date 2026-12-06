@@ -363,6 +363,8 @@ impl OpenAiCompatibleProvider {
 }
 
 fn wire_message(message: &ChatMessage, vision: bool) -> AiResult<Value> {
+    // Reject locally rather than letting the provider answer a bare 400.
+    message.validate()?;
     let role = match message.role {
         Role::System => "system",
         Role::User => "user",

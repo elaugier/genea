@@ -58,14 +58,16 @@ impl EventKind {
             other if other.starts_with("custom:") => {
                 Self::Custom(other["custom:".len()..].to_owned())
             }
-            other => return Err(crate::error::unknown_value("event kind", other)),
+            other => return Err(crate::error::unknown_value("nature de l'événement", other)),
         })
     }
 
     pub fn parse_user(value: &str) -> Result<Self, DomainError> {
         let trimmed = value.trim();
         if trimmed.is_empty() {
-            return Err(DomainError::validation("event kind must not be empty"));
+            return Err(DomainError::validation(
+                "la nature de l'événement ne doit pas être vide",
+            ));
         }
         let normalized = trimmed.to_lowercase();
         Ok(match normalized.as_str() {
@@ -79,7 +81,7 @@ impl EventKind {
             "profession" | "occupation" => Self::Occupation,
             "service militaire" | "military" | "military_service" => Self::MilitaryService,
             "migration" | "émigration" | "emigration" => Self::Migration,
-            other => Self::Custom(validate_single_line("event kind", other, 100)?),
+            other => Self::Custom(validate_single_line("nature de l'événement", other, 100)?),
         })
     }
 
@@ -114,7 +116,7 @@ pub struct Place {
 
 impl Place {
     pub fn new(name: impl Into<String>) -> Result<Self, DomainError> {
-        let name = validate_single_line("place name", &name.into(), 500)?;
+        let name = validate_single_line("nom du lieu", &name.into(), 500)?;
         Ok(Self {
             name,
             locality: None,
@@ -125,16 +127,16 @@ impl Place {
     }
 
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_single_line("place name", &self.name, 500)?;
+        validate_single_line("nom du lieu", &self.name, 500)?;
         if let Some((lat, lon)) = self.coordinates
             && (!(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon))
         {
-            return Err(DomainError::validation("invalid place coordinates"));
+            return Err(DomainError::validation("coordonnées du lieu invalides"));
         }
         for (field, value) in [
-            ("locality", &self.locality),
-            ("region", &self.region),
-            ("country", &self.country),
+            ("localité", &self.locality),
+            ("région", &self.region),
+            ("pays", &self.country),
         ] {
             validate_optional_text(field, value.as_deref())?;
         }
@@ -196,7 +198,7 @@ impl ParticipantRole {
             "officiant" => Self::Officiant,
             "informant" => Self::Informant,
             other if other.starts_with("other:") => Self::Other(other["other:".len()..].to_owned()),
-            other => return Err(crate::error::unknown_value("participant role", other)),
+            other => return Err(crate::error::unknown_value("rôle de participant", other)),
         })
     }
 
@@ -210,7 +212,7 @@ impl ParticipantRole {
             "témoin" | "temoin" | "witness" => Self::Witness,
             "officiant" | "officier" => Self::Officiant,
             "informateur" | "informant" => Self::Informant,
-            other => Self::Other(validate_single_line("participant role", other, 100)?),
+            other => Self::Other(validate_single_line("rôle de participant", other, 100)?),
         })
     }
 
@@ -261,7 +263,7 @@ pub struct Event {
     pub archive_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    pub revision: u32,
+    pub revision: u64,
 }
 
 impl Event {
@@ -301,19 +303,19 @@ impl Event {
         }
         if self.participants.len() > 256 {
             return Err(DomainError::validation(
-                "an event may not have more than 256 participants",
+                "un événement ne peut pas avoir plus de 256 participants",
             ));
         }
         let mut seen = std::collections::BTreeSet::new();
         for participant in &self.participants {
             if !seen.insert(participant.person_id.clone()) {
                 return Err(DomainError::validation(
-                    "a person may not appear twice in the same event",
+                    "une personne ne peut pas apparaître deux fois dans le même événement",
                 ));
             }
         }
-        validate_optional_text("event description", self.description.as_deref())?;
-        validate_optional_text("archive reason", self.archive_reason.as_deref())?;
+        validate_optional_text("description de l'événement", self.description.as_deref())?;
+        validate_optional_text("motif d'archivage", self.archive_reason.as_deref())?;
         validate_metadata(&self.metadata)
     }
 

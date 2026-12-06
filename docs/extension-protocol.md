@@ -86,10 +86,20 @@ let mut host = ExtensionHost::launch(manifest, TrustDecision::Approved)?;
 pas que le point d'entrée existe ; `resolve_entrypoint()` est une opération
 distincte.
 
+**La CLI persiste l'approbation.** `genea ext call --approve` enregistre les
+empreintes SHA-256 du manifeste et de l'exécutable dans
+`<données utilisateur>/extension-approvals.json`. Les appels suivants, sans
+`--approve`, ne sont autorisés que si les deux empreintes sont inchangées :
+un binaire ou un manifeste modifié est refusé et doit être revérifié puis
+réapprouvé. `genea ext revoke --id <extension>` retire l'approbation. Une
+extension sans aucune approbation enregistrée est refusée avant même que son
+exécutable soit recherché.
+
 En développement et dans les tests, `launch_with_entrypoint` accepte un chemin
 explicite. Ce chemin peut être absolu ; il reste soumis à l'approbation
-explicite. Il ne doit pas être utilisé pour contourner la validation d'un
-manifeste en production.
+explicite. Le `--entrypoint` de la CLI est d'ailleurs refusé dans les builds
+de production : il ne doit pas servir à contourner la validation d'un
+manifeste.
 
 ## Transport
 

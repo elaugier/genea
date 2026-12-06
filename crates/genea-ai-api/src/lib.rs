@@ -145,6 +145,32 @@ impl ChatMessage {
         self.tool_calls = tool_calls;
         self
     }
+
+    /// Role invariants a provider may rely on: only an assistant carries
+    /// tool calls, only a tool result carries a tool call id (and must), and
+    /// attachments are user input. The fields are public for serde, so this
+    /// is enforced at the wire boundary rather than by construction.
+    pub fn validate(&self) -> Result<(), AiError> {
+        let invalid = match self.role {
+            Role::System | Role::User => !self.tool_calls.is_empty() || self.tool_call_id.is_some(),
+            Role::Assistant => self.tool_call_id.is_some(),
+            Role::Tool => self.tool_call_id.is_none() || !self.tool_calls.is_empty(),
+        };
+        if invalid {
+            return Err(AiError::InvalidRequest(format!(
+                "malformed {:?} message: tool_calls={} tool_call_id={:?}",
+                self.role,
+                self.tool_calls.len(),
+                self.tool_call_id
+            )));
+        }
+        if !self.attachments.is_empty() && self.role != Role::User {
+            return Err(AiError::InvalidRequest(
+                "attachments are only valid on user messages".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

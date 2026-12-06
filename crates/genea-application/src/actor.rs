@@ -25,11 +25,15 @@ impl Actor {
         Self(format!("extension:{id}"))
     }
 
-    /// Actor recorded when a human approves an AI proposal. Both origins remain
-    /// visible in the audit trail.
+    /// Actor recorded when someone approves a proposal. The approver is part
+    /// of the actor so the mutation audit names the human decision-maker
+    /// instead of an anonymous hardcoded `user`; both origins remain visible.
     #[must_use]
-    pub fn approval(proposer: &str, proposal_id: &str) -> Self {
-        Self(format!("user-approved:{proposer}:{proposal_id}"))
+    pub fn approval(approver: &Actor, proposer: &str, proposal_id: &str) -> Self {
+        Self(format!(
+            "{}-approved:{proposer}:{proposal_id}",
+            approver.as_str()
+        ))
     }
 
     /// Whether this actor may author a proposal: a human (`user`), the local

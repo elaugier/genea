@@ -141,7 +141,7 @@ pub struct Assertion {
     pub archive_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    pub revision: u32,
+    pub revision: u64,
 }
 
 impl Assertion {
@@ -160,7 +160,7 @@ impl Assertion {
             id,
             subject,
             proposition: validate_required_text(
-                "assertion proposition",
+                "proposition de l'assertion",
                 &proposition.into(),
                 10_000,
             )?,
@@ -178,34 +178,45 @@ impl Assertion {
         Ok(assertion)
     }
 
+    /// Copy with the proposition trimmed: the canonical form `validate`
+    /// expects.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.proposition = copy.proposition.trim().to_owned();
+        copy
+    }
+
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_required_text("assertion proposition", &self.proposition, 10_000)?;
+        validate_required_text("proposition de l'assertion", &self.proposition, 10_000)?;
         if self.source_ids.len() > 100 {
             return Err(DomainError::validation(
-                "an assertion may not reference more than 100 sources",
+                "une assertion ne peut pas référencer plus de 100 sources",
             ));
         }
         let mut seen = std::collections::BTreeSet::new();
         for source in &self.source_ids {
             if !seen.insert(source) {
                 return Err(DomainError::validation(
-                    "the same source is referenced twice by an assertion",
+                    "la même source est référencée deux fois par une assertion",
                 ));
             }
         }
         if let Some(author) = &self.author
             && author.len() > 500
         {
-            return Err(DomainError::validation("assertion author is too long"));
+            return Err(DomainError::validation(
+                "l'auteur de l'assertion est trop long",
+            ));
         }
         if let Some(confidence) = self.confidence
             && !(1..=100).contains(&confidence)
         {
             return Err(DomainError::validation(
-                "assertion confidence must be between 1 and 100",
+                "la confiance d'une assertion doit être comprise entre 1 et 100",
             ));
         }
-        validate_optional_text("archive reason", self.archive_reason.as_deref())?;
+        validate_optional_text("motif d'archivage", self.archive_reason.as_deref())?;
         Ok(())
     }
 

@@ -47,15 +47,19 @@ pub const MAX_TEXT_LEN: usize = 100_000;
 pub fn validate_metadata(metadata: &Metadata) -> Result<(), DomainError> {
     if metadata.len() > 128 {
         return Err(DomainError::validation(
-            "metadata may not contain more than 128 entries",
+            "les métadonnées ne peuvent pas contenir plus de 128 entrées",
         ));
     }
     for (key, value) in metadata {
         if key.trim().is_empty() {
-            return Err(DomainError::validation("metadata keys must not be empty"));
+            return Err(DomainError::validation(
+                "les clés de métadonnées ne doivent pas être vides",
+            ));
         }
         if key.len() > 128 || value.len() > 4096 {
-            return Err(DomainError::validation("metadata key or value is too long"));
+            return Err(DomainError::validation(
+                "clé ou valeur de métadonnée trop longue",
+            ));
         }
     }
     Ok(())
@@ -67,7 +71,7 @@ pub(crate) fn validate_optional_text(field: &str, value: Option<&str>) -> Result
         && text.len() > MAX_TEXT_LEN
     {
         return Err(DomainError::validation(format!(
-            "{field} exceeds {MAX_TEXT_LEN} bytes"
+            "{field} dépasse {MAX_TEXT_LEN} octets"
         )));
     }
     Ok(())
@@ -82,12 +86,12 @@ pub(crate) fn validate_required_text(
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(DomainError::validation(format!(
-            "{field} must not be empty"
+            "{field} ne doit pas être vide"
         )));
     }
     if trimmed.len() > max_len {
         return Err(DomainError::validation(format!(
-            "{field} exceeds {max_len} bytes"
+            "{field} dépasse {max_len} octets"
         )));
     }
     Ok(trimmed.to_owned())
@@ -103,7 +107,7 @@ pub(crate) fn validate_single_line(
 ) -> Result<String, DomainError> {
     if value.trim().contains(['\n', '\r', '\0']) {
         return Err(DomainError::validation(format!(
-            "{field} must be a single line"
+            "{field} doit tenir sur une seule ligne"
         )));
     }
     validate_required_text(field, value, max_len)

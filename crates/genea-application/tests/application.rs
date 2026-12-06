@@ -1660,3 +1660,74 @@ async fn only_known_kinds_of_actors_may_author_a_proposal() {
             .expect("propose");
     }
 }
+
+async fn person(harness: &Harness, name: &str) -> genea_domain::PersonId {
+    harness
+        .application
+        .create_person(NewPerson::simple(name).expect("name"), &Actor::user())
+        .await
+        .expect("create person")
+        .id
+}
+
+#[tokio::test]
+async fn a_filiation_cycle_is_rejected() {
+    let harness = harness().await;
+    let alice = person(&harness, "Alice Cycle").await;
+    let bruno = person(&harness, "Bruno Cycle").await;
+    let parent = |parent: &genea_domain::PersonId, child: &genea_domain::PersonId| {
+        let mut command =
+            genea_application::NewRelationship::new(genea_domain::RelationshipKind::ParentChild {
+                kind: genea_domain::ParentChildKind::Biological,
+            });
+        command.participants = vec![
+            genea_domain::RelationshipParticipant::new(
+                parent.clone(),
+                genea_domain::RelationshipRole::Parent,
+            ),
+            genea_domain::RelationshipParticipant::new(
+                child.clone(),
+                genea_domain::RelationshipRole::Child,
+            ),
+        ];
+        command
+    };
+    harness
+        .application
+        .create_relationship(parent(&alice, &bruno), &Actor::user())
+        .await
+        .expect("first filiation");
+
+    // The direct inversion closes a cycle and must be refused.
+    let inverted = harness
+        .application
+        .create_relationship(parent(&bruno, &alice), &Actor::user())
+        .await;
+    assert!(
+        inverted.is_err(),
+        "B parent of A when A parent of B is a cycle"
+    );
+
+    // A two-generation detour is equally cyclic.
+    let celia = person(&harness, "Celia Cycle").await;
+    harness
+        .application
+        .create_relationship(parent(&bruno, &celia), &Actor::user())
+        .await
+        .expect("second filiation");
+    let indirect = harness
+        .application
+        .create_relationship(parent(&celia, &alice), &Actor::user())
+        .await;
+    assert!(
+        indirect.is_err(),
+        "a cycle through two generations is a cycle"
+    );
+
+    // A filiation that opens no cycle is still accepted.
+    harness
+        .application
+        .create_relationship(parent(&alice, &celia), &Actor::user())
+        .await
+        .expect("non cyclic filiation");
+}

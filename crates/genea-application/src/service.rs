@@ -134,8 +134,8 @@ fn normalize_archive_reason(reason: Option<&str>) -> Option<String> {
 }
 
 fn ensure_expected_revision(
-    actual: u32,
-    expected: u32,
+    actual: u64,
+    expected: u64,
     kind: EntityKind,
     id: &str,
 ) -> AppResult<()> {
@@ -293,6 +293,7 @@ impl Application {
         person.sex = command.changes.sex;
         person.notes = command.changes.notes;
         person.touch(now);
+        person = person.normalized();
         person.validate()?;
 
         let mut batch = WriteBatch::new();
@@ -998,6 +999,87 @@ impl Application {
 
     // ----------------------------------------------------------- relationships
 
+    /// All parent/child edges of active filiations, as `(parent, child)`
+    /// pairs, optionally ignoring one relationship (the one being replaced).
+    async fn filiation_edges(
+        &self,
+        ignore: Option<&genea_domain::RelationshipId>,
+    ) -> AppResult<Vec<(PersonId, PersonId)>> {
+        let mut edges = Vec::new();
+        let mut offset = 0u32;
+        loop {
+            let page = self
+                .repository
+                .list_relationships(PageRequest::new(PageRequest::MAX_LIMIT, offset))
+                .await?;
+            let done = page.items.len() < PageRequest::MAX_LIMIT as usize;
+            for relationship in &page.items {
+                if relationship.archived_at.is_some()
+                    || ignore.is_some_and(|ignored| &relationship.id == ignored)
+                {
+                    continue;
+                }
+                if let Some(edge) =
+                    parent_child_edge(&relationship.kind, &relationship.participants)
+                {
+                    edges.push(edge);
+                }
+            }
+            if done {
+                return Ok(edges);
+            }
+            offset = offset.saturating_add(PageRequest::MAX_LIMIT);
+        }
+    }
+
+    /// Refuses a whole import (GEDCOM or JSON) whose filiations would close
+    /// a cycle, alone or combined with the existing ones. Imports insert in
+    /// bulk and bypass `create_relationship`, so they are checked here.
+    async fn ensure_import_acyclic(
+        &self,
+        relationships: &[genea_domain::Relationship],
+    ) -> AppResult<()> {
+        let mut edges = self.filiation_edges(None).await?;
+        for relationship in relationships {
+            if relationship.archived_at.is_none()
+                && let Some(edge) =
+                    parent_child_edge(&relationship.kind, &relationship.participants)
+            {
+                edges.push(edge);
+            }
+        }
+        if filiation_cycle_exists(&edges) {
+            return Err(ApplicationError::InvalidInput(
+                "l'import créerait un cycle de filiation (une personne serait son propre ancêtre)"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses a filiation that would close a cycle: making `parent` a parent
+    /// of `child` is impossible when `parent` already descends from `child`.
+    /// The domain validation is intra-record by design; this invariant is
+    /// carried by the application, which is the only write door.
+    async fn ensure_filiation_acyclic(
+        &self,
+        kind: &genea_domain::RelationshipKind,
+        participants: &[genea_domain::RelationshipParticipant],
+        ignore: Option<&genea_domain::RelationshipId>,
+    ) -> AppResult<()> {
+        let Some((parent, child)) = parent_child_edge(kind, participants) else {
+            return Ok(());
+        };
+        let mut edges = self.filiation_edges(ignore).await?;
+        edges.push((parent.clone(), child.clone()));
+        if filiation_cycle_exists(&edges) {
+            return Err(ApplicationError::InvalidInput(format!(
+                "cette filiation créerait un cycle : {parent} descend déjà de {child}"
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn create_relationship(
         &self,
         command: NewRelationship,
@@ -1006,6 +1088,8 @@ impl Application {
         for participant in &command.participants {
             self.require_person(&participant.person_id).await?;
         }
+        self.ensure_filiation_acyclic(&command.kind, &command.participants, None)
+            .await?;
         let now = self.clock.now();
         let id = RelationshipId::new(self.ids.next_id())?;
         let relationship = genea_domain::Relationship::new(
@@ -1311,6 +1395,7 @@ impl Application {
             ));
             report.imported.events += 1;
         }
+        let mut imported_relationships = Vec::new();
         for relationship in &parsed.relationships {
             if skip_existing
                 && self
@@ -1322,6 +1407,7 @@ impl Application {
                 report.skipped_existing += 1;
                 continue;
             }
+            imported_relationships.push(relationship.clone());
             batch.push(WriteOp::InsertRelationship(relationship.clone()));
             batch.audit(AuditEntry::new(
                 now,
@@ -1371,6 +1457,7 @@ impl Application {
             ));
             report.imported.assertions += 1;
         }
+        self.ensure_import_acyclic(&imported_relationships).await?;
         Ok((batch, report))
     }
 
@@ -1610,6 +1697,8 @@ impl Application {
             }
             staged_media.push((media, entry.targets));
         }
+
+        self.ensure_import_acyclic(&relationships).await?;
 
         let mut batch = WriteBatch::new();
         for person in people {
@@ -2079,6 +2168,12 @@ impl Application {
         for participant in &command.changes.participants {
             self.require_person(&participant.person_id).await?;
         }
+        self.ensure_filiation_acyclic(
+            &command.changes.kind,
+            &command.changes.participants,
+            Some(&command.id),
+        )
+        .await?;
         relationship.kind = command.changes.kind;
         relationship.participants = command.changes.participants;
         relationship.start_date = command.changes.start_date;
@@ -2227,6 +2322,7 @@ impl Application {
             .map(|caption| caption.trim().to_owned())
             .filter(|caption| !caption.is_empty());
         media.touch(self.clock.now());
+        media = media.normalized();
         media.validate()?;
 
         let mut batch = WriteBatch::new();
@@ -2596,11 +2692,23 @@ impl Application {
         }
         let mut person_id = None;
         if proposal.status == ProposalStatus::Accepted {
-            let actor = Actor::approval(&proposal.actor, &proposal.id);
-            if let Some(id) = self.repository.person_created_by(actor.as_str()).await?
-                && self.get_person(&id).await?.is_some()
-            {
-                person_id = Some(id);
+            // The mutation audit actor embeds the approver, which is not known
+            // here: read it back from the proposal.accept audit entry.
+            let audits = self
+                .repository
+                .audit_for(EntityKind::Proposal, &proposal.id)
+                .await?;
+            let approver = audits
+                .iter()
+                .find(|record| record.action == "proposal.accept")
+                .map(|record| record.actor.clone());
+            if let Some(approver) = approver {
+                let actor = Actor::approval(&Actor::new(approver), &proposal.actor, &proposal.id);
+                if let Some(id) = self.repository.person_created_by(actor.as_str()).await?
+                    && self.get_person(&id).await?.is_some()
+                {
+                    person_id = Some(id);
+                }
             }
         }
         Ok(Some((proposal.status, person_id)))
@@ -2639,7 +2747,7 @@ impl Application {
             }
             PURGE_CONFIRMATION.clone_into(&mut command.confirmation);
         }
-        let approval_actor = Actor::approval(&proposal.actor, &proposal.id);
+        let approval_actor = Actor::approval(approver, &proposal.actor, &proposal.id);
         // Claim the proposal before touching any data: only one approver can
         // win this transition, so the mutation is applied at most once.
         self.transition_proposal(id, ProposalStatus::Pending, ProposalStatus::Applying)
@@ -3530,6 +3638,58 @@ fn validate_mutation_shape(mutation: &ProposedMutation, now: DateTime<Utc>) -> A
         | ProposedMutation::PurgeEntity(_)
         | ProposedMutation::DeletePerson(_) => Ok(()),
     }
+}
+
+/// The `(parent, child)` edge of a parent/child relationship, if it is one.
+fn parent_child_edge(
+    kind: &genea_domain::RelationshipKind,
+    participants: &[genea_domain::RelationshipParticipant],
+) -> Option<(PersonId, PersonId)> {
+    if !matches!(kind, genea_domain::RelationshipKind::ParentChild { .. }) {
+        return None;
+    }
+    let parent = participants
+        .iter()
+        .find(|p| p.role == genea_domain::RelationshipRole::Parent)?;
+    let child = participants
+        .iter()
+        .find(|p| p.role == genea_domain::RelationshipRole::Child)?;
+    Some((parent.person_id.clone(), child.person_id.clone()))
+}
+
+/// Depth-first search over parent→child edges: `true` when a person is its
+/// own ancestor. `expanded` guards the recursion on a legacy cyclic graph.
+fn filiation_cycle_exists(edges: &[(PersonId, PersonId)]) -> bool {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut children_of: BTreeMap<&PersonId, Vec<&PersonId>> = BTreeMap::new();
+    for (parent, child) in edges {
+        children_of.entry(parent).or_default().push(child);
+    }
+    edges.iter().any(|(parent, _)| {
+        // A cycle exists when a parent is reachable from its own child.
+        edges.iter().any(|(p, child)| {
+            p == parent && filiation_reaches(&children_of, child, parent, &mut BTreeSet::new())
+        })
+    })
+}
+
+fn filiation_reaches(
+    children_of: &std::collections::BTreeMap<&PersonId, Vec<&PersonId>>,
+    from: &PersonId,
+    target: &PersonId,
+    expanded: &mut std::collections::BTreeSet<PersonId>,
+) -> bool {
+    if from == target {
+        return true;
+    }
+    if !expanded.insert(from.clone()) {
+        return false;
+    }
+    children_of
+        .get(from)
+        .into_iter()
+        .flatten()
+        .any(|child| filiation_reaches(children_of, child, target, expanded))
 }
 
 /// Blocking dependencies and media links found before a purge.

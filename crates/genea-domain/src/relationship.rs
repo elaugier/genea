@@ -82,7 +82,7 @@ impl RelationshipKind {
                 kind: parse_sibling(detail)?,
             },
             "other" => Self::Other {
-                label: validate_single_line("relationship label", detail, 100)?,
+                label: validate_single_line("libellé de relation", detail, 100)?,
             },
             _ => return Err(crate::error::unknown_value("relationship kind", code)),
         })
@@ -112,7 +112,7 @@ impl RelationshipKind {
                 kind: SiblingKind::Unknown,
             },
             other => Self::Other {
-                label: validate_single_line("relationship label", other, 100)?,
+                label: validate_single_line("libellé de relation", other, 100)?,
             },
         })
     }
@@ -309,7 +309,7 @@ pub struct Relationship {
     pub archive_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    pub revision: u32,
+    pub revision: u64,
 }
 
 impl Relationship {
@@ -343,19 +343,19 @@ impl Relationship {
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.participants.len() < 2 {
             return Err(DomainError::validation(
-                "a relationship needs at least two participants",
+                "une relation nécessite au moins deux participants",
             ));
         }
         if self.participants.len() > 32 {
             return Err(DomainError::validation(
-                "a relationship may not have more than 32 participants",
+                "une relation ne peut pas avoir plus de 32 participants",
             ));
         }
         let mut seen = std::collections::BTreeSet::new();
         for participant in &self.participants {
             if !seen.insert(participant.person_id.clone()) {
                 return Err(DomainError::validation(
-                    "a person may appear only once in a relationship",
+                    "une personne ne peut apparaître qu'une fois dans une relation",
                 ));
             }
         }
@@ -368,7 +368,7 @@ impl Relationship {
         // exports) takes "the other participant" for granted.
         if !matches!(self.kind, RelationshipKind::Other { .. }) && self.participants.len() != 2 {
             return Err(DomainError::validation(
-                "this kind of relationship joins exactly two people",
+                "cette nature de relation unit exactement deux personnes",
             ));
         }
         match &self.kind {
@@ -377,26 +377,26 @@ impl Relationship {
                     || roles.get(&RelationshipRole::Child) != Some(&1)
                 {
                     return Err(DomainError::validation(
-                        "a parent/child relationship needs exactly one parent and one child",
+                        "une filiation nécessite exactement un parent et un enfant",
                     ));
                 }
             }
             RelationshipKind::Spousal { .. } => {
                 if roles.get(&RelationshipRole::Spouse) != Some(&2) {
                     return Err(DomainError::validation(
-                        "a spousal relationship needs exactly two spouses",
+                        "une union nécessite exactement deux conjoints",
                     ));
                 }
             }
             RelationshipKind::Sibling { .. } => {
                 if roles.get(&RelationshipRole::Sibling) != Some(&2) {
                     return Err(DomainError::validation(
-                        "a sibling relationship needs exactly two siblings",
+                        "une fratrie nécessite exactement deux membres",
                     ));
                 }
             }
             RelationshipKind::Other { label } => {
-                validate_single_line("relationship label", label, 100)?;
+                validate_single_line("libellé de relation", label, 100)?;
             }
         }
 
@@ -410,11 +410,11 @@ impl Relationship {
             && start.sort_key() > end.sort_key()
         {
             return Err(DomainError::validation(
-                "relationship start date is after its end date",
+                "le début de la relation est après sa fin",
             ));
         }
-        validate_optional_text("relationship notes", self.notes.as_deref())?;
-        validate_optional_text("archive reason", self.archive_reason.as_deref())?;
+        validate_optional_text("notes de relation", self.notes.as_deref())?;
+        validate_optional_text("motif d'archivage", self.archive_reason.as_deref())?;
         validate_metadata(&self.metadata)
     }
 

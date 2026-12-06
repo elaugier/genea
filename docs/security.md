@@ -246,7 +246,8 @@ Traitez les journaux avec la même prudence que les données.
 Un modèle ne peut jamais écrire directement. Les outils d'écriture produisent
 une `ProposedMutation` persistée avec le statut `pending`. L'acceptation passe
 par un service applicatif et inscrit dans l'audit l'acteur
-`user-approved:<proposer>:<proposal_id>`. Rejeter une proposition ne modifie
+`<approbateur>-approved:<proposer>:<proposal_id>`, qui nomme l'approbateur.
+Rejeter une proposition ne modifie
 aucune entité. Voir l'ADR [0004](adr/0004-human-approved-ai-writes.md).
 
 ## Extensions
@@ -255,7 +256,12 @@ aucune entité. Voir l'ADR [0004](adr/0004-human-approved-ai-writes.md).
 
 Un manifeste est une donnée. `ExtensionManifest::load` ne lance aucun
 processus. `ExtensionHost::launch` exige `TrustDecision::Approved` ; la CLI
-exige `--approve`. Une extension refusée produit une erreur avant `spawn`.
+exige `--approve` à la première exécution. L'approbation est alors persistée
+dans `<données utilisateur>/extension-approvals.json` avec les empreintes
+SHA-256 du manifeste et de l'exécutable : les appels suivants ne sont permis
+que pour ces octets exacts, un binaire ou un manifeste modifié est refusé
+jusqu'à réapprobation, et `genea ext revoke --id` retire l'approbation. Une
+extension refusée produit une erreur avant `spawn`.
 
 ### Processus non isolé
 
@@ -276,8 +282,8 @@ la source.
 - Permissions inconnues refusées.
 
 Un chemin explicite (`--entrypoint`, `launch_with_entrypoint`) est une facilité
-de développement qui peut désigner un binaire arbitraire. Il reste soumis à
-`--approve` et ne doit pas être exposé à une entrée non fiable.
+de développement qui peut désigner un binaire arbitraire. Il est refusé dans
+les builds de production de la CLI et reste soumis à l'approbation.
 
 ### Données transmises
 
@@ -327,7 +333,8 @@ transaction SQLite que les mutations. Les acteurs sont des chaînes stables :
 
 - `user` : action humaine directe ;
 - `ai:<provider>` : proposition d'un modèle ;
-- `user-approved:<proposer>:<proposal_id>` : acceptation humaine ;
+- `<approbateur>-approved:<proposer>:<proposal_id>` : acceptation, l'acteur
+  nommant l'approbateur ;
 - `extension:<id>` : réservé aux intégrations futures.
 
 L'audit n'est pas modifiable depuis les interfaces web ou TUI. Il ne protège

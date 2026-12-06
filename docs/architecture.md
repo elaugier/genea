@@ -93,7 +93,7 @@ texte utilisateur
    -> l'humain accepte
       -> Application::accept_proposal
          -> application via les services métier
-            (audit actor user-approved:<proposer>:<proposal_id>)
+            (audit actor <approbateur>-approved:<proposer>:<proposal_id>)
 ```
 
 Les outils de lecture (`person.search`, `person.get`, `tree.render`,
@@ -193,7 +193,9 @@ AuditEntry {
 ```
 
 Les acteurs sont des chaînes stables : `user`, `ai:<provider>`,
-`user-approved:<proposer>:<proposal_id>`, `extension:<id>`. L'audit est écrit
+`<approbateur>-approved:<proposer>:<proposal_id>`, `extension:<id>`.
+L'approbateur figure dans l'acteur d'audit de la mutation ; l'entrée
+`proposal.accept` est écrite avec l'identité de l'approbateur. L'audit est écrit
 dans la même transaction que la mutation. Il n'est pas modifiable depuis les
 interfaces.
 

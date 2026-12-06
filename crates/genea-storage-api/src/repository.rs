@@ -17,56 +17,56 @@ pub enum WriteOp {
     InsertPerson(Person),
     UpdatePerson {
         person: Person,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     DeletePerson {
         id: PersonId,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     InsertEvent(Event),
     UpdateEvent {
         event: Event,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     DeleteEvent {
         id: EventId,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     InsertRelationship(Relationship),
     UpdateRelationship {
         relationship: Relationship,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     DeleteRelationship {
         id: RelationshipId,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     InsertSource(Source),
     UpdateSource {
         source: Source,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     DeleteSource {
         id: SourceId,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     InsertAssertion(Assertion),
     UpdateAssertion {
         assertion: Assertion,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     DeleteAssertion {
         id: AssertionId,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     InsertMedia(Media),
     UpdateMedia {
         media: Media,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     DeleteMedia {
         id: MediaId,
-        expected_revision: u32,
+        expected_revision: u64,
     },
     LinkMedia {
         media_id: MediaId,
@@ -192,7 +192,7 @@ pub struct ArchivedEntity {
     pub title: String,
     pub archived_at: DateTime<Utc>,
     pub archive_reason: Option<String>,
-    pub revision: u32,
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

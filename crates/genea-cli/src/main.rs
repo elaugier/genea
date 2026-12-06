@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod approvals;
 mod config;
 mod launch;
 
@@ -312,6 +313,12 @@ enum ExtCommand {
     },
     /// Exécute une extension approuvée et appelle un de ses outils.
     Call(ExtCallArgs),
+    /// Retire l'approbation enregistrée d'une extension.
+    Revoke {
+        /// Identifiant de l'extension (champ `id` du manifeste).
+        #[arg(long)]
+        id: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1530,15 +1537,59 @@ async fn cmd_ext(config: &Config, command: ExtCommand, json_output: bool) -> Res
             }
             Ok(())
         }
+        ExtCommand::Revoke { id } => {
+            if approvals::revoke_approval(id.as_str())? {
+                println!("approbation de l'extension {id} retirée");
+            } else {
+                println!("aucune approbation enregistrée pour l'extension {id}");
+            }
+            Ok(())
+        }
         ExtCommand::Call(args) => {
             let manifest = ExtensionManifest::load(&args.manifest)
                 .with_context(|| format!("manifeste {}", args.manifest.display()))?;
-            if !args.approve {
+            if args.entrypoint.is_some() {
+                approvals::ensure_entrypoint_override_allowed()?;
+            }
+            // An extension with no recorded approval is refused outright, even
+            // when its executable is missing or never built.
+            if !args.approve
+                && approvals::trust_status(&manifest.id, "", "")? == approvals::TrustStatus::Unknown
+            {
                 bail!(
                     "l'extension {} n'a pas été approuvée : ajoutez --approve après avoir vérifié \
                      son manifeste et ses permissions",
                     manifest.id
                 );
+            }
+            // The approval is bound to the exact bytes of the manifest and of
+            // the executable: a modified binary or manifest is not trusted.
+            let executable = match args.entrypoint.as_deref() {
+                Some(override_path) => override_path.to_path_buf(),
+                None => manifest
+                    .resolve_entrypoint()
+                    .context("exécutable de l'extension")?,
+            };
+            let manifest_hash = approvals::sha256_file(&args.manifest)?;
+            let entrypoint_hash = approvals::sha256_file(&executable)?;
+            if args.approve {
+                let registry =
+                    approvals::record_approval(&manifest.id, &manifest_hash, &entrypoint_hash)?;
+                eprintln!(
+                    "approbation de l'extension {} enregistrée dans {}",
+                    manifest.id,
+                    registry.display()
+                );
+            } else {
+                match approvals::trust_status(&manifest.id, &manifest_hash, &entrypoint_hash)? {
+                    approvals::TrustStatus::Approved => {}
+                    approvals::TrustStatus::Unknown => unreachable!("checked above"),
+                    approvals::TrustStatus::Changed => bail!(
+                        "le manifeste ou l'exécutable de l'extension {} a changé depuis son \
+                         approbation : revérifiez-le puis relancez avec --approve",
+                        manifest.id
+                    ),
+                }
             }
             let input: Value = serde_json::from_str(&args.input)
                 .context("--input doit être un objet JSON valide")?;
@@ -1548,7 +1599,7 @@ async fn cmd_ext(config: &Config, command: ExtCommand, json_output: bool) -> Res
             let mut host = ExtensionHost::launch_with_entrypoint(
                 manifest,
                 TrustDecision::Approved,
-                args.entrypoint.as_deref(),
+                Some(executable.as_path()),
             )
             .context("lancement de l'extension")?;
             let info = host.initialize().await.context("initialisation")?;
